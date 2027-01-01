@@ -2965,6 +2965,21 @@ static uint32_t SendWmCreate(uint16_t procSel, uint16_t procOff,
                       {0, 1, csel, 0});  // wParam=1 同執行緒送出
         }
     };
+    // WM_GETMINMAXINFO（第十八輪）：真 Windows 在 CreateWindow 期間
+    // WM_NCCREATE 之前送；Windows Command 把字元 metrics 初始化放
+    // 此 handler，沒送則除數為 0、初始 WM_SIZE IDIV by zero 停機。
+    // 只送頂層視窗（parent=0）降低迴歸面。
+    if (!parentGuest) {
+        const uint16_t moff = 0x280;  // MINMAXINFO16 暫存
+        g_mem.Write16(sel, moff + 0, 0);    g_mem.Write16(sel, moff + 2, 0);
+        g_mem.Write16(sel, moff + 4, 800);  g_mem.Write16(sel, moff + 6, 600);
+        g_mem.Write16(sel, moff + 8, 0);    g_mem.Write16(sel, moff + 10, 0);
+        g_mem.Write16(sel, moff + 12, 100); g_mem.Write16(sel, moff + 14, 50);
+        g_mem.Write16(sel, moff + 16, 800); g_mem.Write16(sel, moff + 18, 600);
+        callHooks(WM_GETMINMAXINFO, false);
+        CallGuest(procSel, procOff,
+                  {guest, WM_GETMINMAXINFO, 0, sel, moff});
+    }
     callHooks(WM_NCCREATE, true);
     CallGuest(procSel, procOff, {guest, WM_NCCREATE, 0, sel, 0});
     // WM_NCCREATE 期間 guest 可能 SetWindowLong(GWL_WNDPROC)
@@ -3225,6 +3240,15 @@ static std::map<HWND, bool> g_paintValidated;
 static std::map<uint16_t, FILE*> g_files;
 static uint16_t GuestFile(FILE* f) {
     if (!f) return 0xFFFF;
+    // DOS/Win16 HFILE 小號語意（第十八輪 Leonardo）：Actor 把
+    // handle 存 byte，0x102 被截成 2 寫入失敗。發最低可用
+    // 小號（>=5、重用已關閉），與真 DOS 一致
+    for (uint16_t g = 5; g < 255; ++g) {
+        if (!g_files.count(g)) {
+            g_files[g] = f;
+            return g;
+        }
+    }
     uint16_t g = g_nextHandle++;
     g_files[g] = f;
     return g;
@@ -3528,7 +3552,30 @@ static LRESULT FrameHitTest(HWND frame, int x, int y) {
     return HTCLIENT;
 }
 
+static std::map<uint16_t, HWND> g_sysMenus;  // guest menu -> 宿主視窗
 static void ShowSysMenu(HWND frame, int x, int y) {
+    // guest 自訂系統選單（第十八輪 BailOut/Worm/WinPong）：
+    // GetSystemMenu 後 Append/Remove 的項目是桌面型程式主介面，
+    // 直接顯示 guest menu 本體（已含標準項），非標準 cmd 以
+    // WM_SYSCOMMAND 送 guest
+    auto fit0 = g_frames.find(frame);
+    if (fit0 != g_frames.end() && fit0->second.child) {
+        for (auto& kv : g_sysMenus) {
+            if (kv.second == fit0->second.child) {
+                HMENU gm = BuildHostMenu(kv.first);
+                SetForegroundWindow(frame);
+                int cmd = TrackPopupMenu(gm, TPM_RETURNCMD | TPM_LEFTALIGN,
+                                         x, y, 0, frame, nullptr);
+                DestroyMenu(gm);
+                if (!cmd) return;
+                if ((cmd & 0xFFF0) >= 0xF000)
+                    PostMessageW(frame, WM_SYSCOMMAND, cmd, 0);
+                else
+                    SendMessageW(fit0->second.child, WM_SYSCOMMAND, cmd, 0);
+                return;
+            }
+        }
+    }
     HMENU menu = CreatePopupMenu();
     bool zoomed = FrameZoomed(frame);
     bool iconic = FrameIconic(frame);
@@ -3569,6 +3616,35 @@ static void LayoutFrameChild(HWND frame) {
 
 // 虛擬顯示 ShowWindow：最大化 800x600、最小化圖示窗、還原原矩形。
 // 回傳先前可見狀態（ShowWindow 語意近似）。
+// iconic 預設繪圖（第十八輪 BailOut/Worm）：guest 把 paint 交給
+// DefWindowProc/CallWindowProc(DefWindowProc thunk) 時畫 class icon
+static std::set<HWND> g_iconicDefaultPaint;
+static bool PaintIconicDefault(HWND h, uint16_t msg) {
+    if (msg != WM_PAINT && msg != WM_PAINTICON) return false;
+    Logf("[FRAME] PaintIconicDefault msg=%04X\n", msg);
+    auto fit = g_childToFrame.find(h);
+    if (fit == g_childToFrame.end() || !FrameIconic(fit->second))
+        return false;
+    // GetDC 而非 BeginPaint：guest 可能已 BeginPaint 再呼叫
+    // DefWindowProc，巢狀 BeginPaint clip 為空畫不出圖示
+    HDC dc = GetDC(h);
+    RECT rc; GetClientRect(h, &rc);
+    HBRUSH face = CreateSolidBrush(RGB(192, 192, 192));
+    FillRect(dc, &rc, face);
+    DeleteObject(face);
+    HICON icon = nullptr;
+    auto cit = g_windowClass.find(h);
+    if (cit != g_windowClass.end() && cit->second->icon)
+        icon = g_icons[cit->second->icon];
+    if (!icon) icon = LoadIconW(nullptr, IDI_APPLICATION);
+    DrawIconEx(dc, std::max(0L, (rc.right - 32) / 2),
+               std::max(0L, (rc.bottom - 32) / 2), icon, 32, 32,
+               0, nullptr, DI_NORMAL);
+    ReleaseDC(h, dc);
+    ValidateRect(h, nullptr);
+    g_iconicDefaultPaint.insert(h);
+    return true;
+}
 static BOOL FrameShowWindow(HWND frame, int cmd) {
     auto it = g_frames.find(frame);
     if (it == g_frames.end()) return ShowWindow(frame, cmd);
@@ -4306,6 +4382,8 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             case WM_TIMER: case WM_SETFOCUS: case WM_KILLFOCUS:
             case WM_SIZE: case WM_MOVE: case WM_INITDIALOG:
             case WM_ACTIVATE: case WM_ENABLE: case WM_SHOWWINDOW:
+            case WM_SYSCOMMAND: case WM_PAINTICON:
+            case WM_QUERYDRAGICON: case WM_ACTIVATEAPP:
             case WM_ERASEBKGND: case WM_QUERYOPEN:
             case WM_HSCROLL: case WM_VSCROLL:
             case WM_MDIACTIVATE: case WM_CHILDACTIVATE:
@@ -4349,6 +4427,9 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     msg == WM_MBUTTONDOWN)
                     SetFocus(hwnd);  // 點擊取得鍵盤焦點（WM_CHAR 進 guest）
                 if (msg == WM_PAINT) g_paintValidated[hwnd] = false;
+                if (msg == WM_COMMAND)
+                    Logf("[DLG] WM_COMMAND id=%u code=%u dlg=%d\n",
+                         LOWORD(wp), HIWORD(wp), (int)isDialog);
                 if ((msg == WM_CHAR || msg == WM_SYSCHAR) && wp >= 0x80) {
                     // host WM_CHAR 為 Unicode；Win16 DBCS 逐 byte 送出（Big5）
                     std::string bytes = FromWide(std::wstring(1, (wchar_t)wp));
@@ -4389,6 +4470,13 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     procSel, procOff,
                     {GuestHwnd(hwnd), (uint16_t)msg, guestWp,
                      (uint16_t)(guestLp >> 16), (uint16_t)(guestLp & 0xFFFF)});
+                if (msg == WM_PAINT && g_iconicDefaultPaint.count(hwnd)) {
+                    // guest WM_PAINT erase 蓋掉 PAINTICON 圖示後重繪
+                    // （BailOut）；自繪圖示者不進此路徑（WINEYES）
+                    g_iconicDefaultPaint.erase(hwnd);
+                    PaintIconicDefault(hwnd, WM_PAINTICON);
+                    g_iconicDefaultPaint.erase(hwnd);
+                }
                 if (msg == WM_PAINT && !g_paintValidated[hwnd]) {
                     // guest 未呼叫 BeginPaint：代為驗證 paint region，
                     // 否則 Wine 下子控制項可能不繪製
@@ -5040,18 +5128,40 @@ static LRESULT CALLBACK StaticFrameProc(HWND hwnd, UINT msg, WPARAM wp,
     if (msg == WM_ERASEBKGND) return 1;
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
+static HICON LoadGuestIcon(NeModule& mod, int id, const std::string& rname);
+static HBITMAP BitmapFromResource(const std::vector<uint8_t>& data);
 static HWND CreateGuestControl(const std::wstring& cls,
                                const std::wstring& title, DWORD style,
                                int x, int y, int w, int h, HWND parent,
                                int id) {
     std::wstring hostCls = HostControlClass(cls);
+    std::wstring upperCls = UpperWide(cls);
     bool isGroupBox = hostCls == L"BUTTON" &&
                       (style & 0x0F) == BS_GROUPBOX;
+    // BWCC 面板（第十八輪 Kloks）：BorShade/BorPanel 與面板型
+    // BorBtn（style 0x1000）是背景面板，低位是 BWCC 型別不是
+    // SS_*/BS_*；當灰框面板自繪並沉底，避免蓋住先建的文字
+    bool isBorPanel = upperCls == L"BORSHADE" || upperCls == L"BORPANEL" ||
+                      (upperCls == L"BORBTN" && (style & 0x1000));
+    std::wstring ctlTitle = title;
+    if (isBorPanel) {
+        style = (style & ~0x1Fu) | SS_GRAYFRAME;
+        if (upperCls == L"BORBTN") ctlTitle.clear();
+    } else if (upperCls == L"BORBTN") {
+        style &= ~0x9000u;  // 剝 BWCC bitmap/面板 bits
+        // title="Button" 是 BWCC 佔位字，原版依 ID 換字
+        // （1=OK/2=Cancel/998=Help 為推定，明標）
+        if (ctlTitle == L"Button") {
+            if (id == 1) ctlTitle = L"OK";
+            else if (id == 2) ctlTitle = L"Cancel";
+            else if (id == 998) ctlTitle = L"Help";
+        }
+    }
     DWORD ssType = style & 0x1F;
-    bool isStaticFrame = hostCls == L"STATIC" &&
+    bool isStaticFrame = isBorPanel || (hostCls == L"STATIC" &&
         (ssType == SS_BLACKRECT || ssType == SS_GRAYRECT ||
          ssType == SS_WHITERECT || ssType == SS_BLACKFRAME ||
-         ssType == SS_GRAYFRAME || ssType == SS_WHITEFRAME);
+         ssType == SS_GRAYFRAME || ssType == SS_WHITEFRAME));
     if (isStaticFrame) {
         static bool sfReg = false;
         if (!sfReg) {
@@ -5082,7 +5192,7 @@ static HWND CreateGuestControl(const std::wstring& cls,
     }
     // 尊重 guest WS_VISIBLE：強制顯示隱藏控制項會蓋住兄弟
     // （Casino owner-draw「Hand Over」無 WS_VISIBLE 被顯示重疊）
-    HWND hwnd = CreateWindowExW(0, hostCls.c_str(), title.c_str(),
+    HWND hwnd = CreateWindowExW(0, hostCls.c_str(), ctlTitle.c_str(),
                                 (isGroupBox ? (style & ~0x0Fu) : style) |
                                     WS_CHILD | WS_CLIPSIBLINGS,
                                 x, y, w, h,
@@ -5098,6 +5208,44 @@ static HWND CreateGuestControl(const std::wstring& cls,
         if (isGroupBox || isStaticFrame)
             SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        // SS_ICON/SS_BITMAP（第十八輪 TetWin）：title 是資源名稱/id，
+        // 宿主 STATIC 無此資源故空白；從 guest 資源載入後 STM_SETICON
+        if (hostCls == L"STATIC" && ssType == SS_ICON) {
+            std::string name = FromWide(title);
+            int iconId = -1;
+            std::string rname;
+            if (!name.empty() && name[0] == '#')
+                iconId = atoi(name.c_str() + 1);
+            else if (!name.empty() &&
+                     name.find_first_not_of("0123456789") == std::string::npos)
+                iconId = atoi(name.c_str());
+            else
+                rname = name;
+            HICON icon = nullptr;
+            if (iconId >= 32512)  // 系統圖示
+                icon = LoadIconW(nullptr, MAKEINTRESOURCEW(iconId));
+            else
+                icon = LoadGuestIcon(g_ne, iconId, rname);
+            if (icon) SendMessageW(hwnd, STM_SETICON, (WPARAM)icon, 0);
+        } else if (hostCls == L"STATIC" && ssType == SS_BITMAP) {
+            std::string name = FromWide(title);
+            int bmpId = -1;
+            std::string rname;
+            if (!name.empty() && name[0] == '#')
+                bmpId = atoi(name.c_str() + 1);
+            else if (!name.empty() &&
+                     name.find_first_not_of("0123456789") == std::string::npos)
+                bmpId = atoi(name.c_str());
+            else
+                rname = name;
+            const NeResource* r = FindResIn(g_ne, 2, bmpId, rname);
+            if (r) {
+                HBITMAP bmp = BitmapFromResource(r->data);
+                if (bmp)
+                    SendMessageW(hwnd, STM_SETIMAGE, IMAGE_BITMAP,
+                                 (LPARAM)bmp);
+            }
+        }
         InvalidateRect(hwnd, nullptr, TRUE);
     }
     return hwnd;
@@ -5173,6 +5321,23 @@ static void ResNameArg(uint16_t sel, uint16_t off, int& id, std::string& name) {
     else { id = -1; name = g_mem.ReadStr(sel, off); }
 }
 
+// 1bpp 資源建真 monochrome bitmap（第十八輪 Patuman）：烘成彩色
+// 會失去 mono→color BitBlt 以 text/bk 色著色的 Win16 語意。
+// DIB bits bottom-up/DWORD 對齊列，device bitmap top-down/WORD 對齊。
+static HBITMAP MonoBitmapFromDib(int w, int h, const uint8_t* bits,
+                                 size_t avail, bool topDown) {
+    if (w <= 0 || h <= 0) return nullptr;
+    int dibRow = ((w + 31) / 32) * 4;
+    int devRow = ((w + 15) / 16) * 2;
+    if (avail < (size_t)dibRow * h) return nullptr;
+    std::vector<uint8_t> dev((size_t)devRow * h, 0);
+    for (int y = 0; y < h; ++y) {
+        int sy = topDown ? y : (h - 1 - y);
+        memcpy(&dev[(size_t)y * devRow], bits + (size_t)sy * dibRow,
+               std::min(dibRow, devRow));
+    }
+    return CreateBitmap(w, h, 1, 1, dev.data());
+}
 static HBITMAP BitmapFromResource(const std::vector<uint8_t>& data) {
     const uint8_t* p = data.data();
     size_t len = data.size();
@@ -5208,7 +5373,10 @@ static HBITMAP BitmapFromResource(const std::vector<uint8_t>& data) {
             bmi->bmiColors[i].rgbReserved = 0;
         }
         const void* bits = p + 12 + colors * 3;
-        if ((const uint8_t*)bits < p + len)
+        if (bpp == 1 && (const uint8_t*)bits < p + len)
+            bmp = MonoBitmapFromDib(w, h, (const uint8_t*)bits,
+                                    len - (12 + colors * 3), false);
+        else if ((const uint8_t*)bits < p + len)
             bmp = CreateDIBitmap(dc, &bmi->bmiHeader, CBM_INIT, bits, bmi,
                                  DIB_RGB_COLORS);
     } else {
@@ -5220,7 +5388,15 @@ static HBITMAP BitmapFromResource(const std::vector<uint8_t>& data) {
                          ? bmi->bmiHeader.biClrUsed
                          : (1 << bmi->bmiHeader.biBitCount);
         const void* bits = p + sizeof(BITMAPINFOHEADER) + colors * 4;
-        if ((const uint8_t*)bits < p + len)
+        if (bmi->bmiHeader.biBitCount == 1 &&
+            bmi->bmiHeader.biCompression == BI_RGB &&
+            (const uint8_t*)bits < p + len)
+            bmp = MonoBitmapFromDib(
+                bmi->bmiHeader.biWidth, abs(bmi->bmiHeader.biHeight),
+                (const uint8_t*)bits,
+                len - (sizeof(BITMAPINFOHEADER) + colors * 4),
+                bmi->bmiHeader.biHeight < 0);
+        else if ((const uint8_t*)bits < p + len)
             bmp = CreateDIBitmap(dc, &bmi->bmiHeader, CBM_INIT, bits, bmi,
                                  DIB_RGB_COLORS);
     }
@@ -5562,10 +5738,15 @@ static HWND CreateDialogFromTemplate(const std::vector<uint8_t>& d,
                 Logf("[DLG] frame class 註冊失敗\n");
             frameClassReg2 = true;
         }
+        // modeless/child dialog 尊重 template WS_VISIBLE（第十八輪
+        // OWL Game Suspended 遮板無 WS_VISIBLE 被強制顯示蓋棋盤）
+        bool showDlg = modal || (style & WS_VISIBLE);
         frame = CreateWindowExW(0, L"Win31Frame", caption.c_str(),
-                                childDlg ? (WS_CHILD | WS_VISIBLE |
+                                childDlg ? (WS_CHILD |
+                                            (showDlg ? WS_VISIBLE : 0) |
                                             WS_CLIPSIBLINGS)
-                                         : (WS_POPUP | WS_VISIBLE),
+                                         : (WS_POPUP |
+                                            (showDlg ? WS_VISIBLE : 0)),
                                 px, py,
                                 pw + 2 * 3,
                                 ph + 2 * 3 + FRAME_CAPTION,
@@ -5687,6 +5868,15 @@ static HWND CreateDialogFromTemplate(const std::vector<uint8_t>& d,
                    (uint16_t)(initParam >> 16),
                    (uint16_t)(initParam & 0xFFFF)});
         Logf("[DLG] WM_INITDIALOG 回傳 %u\n", initRet & 0xFFFF);
+        // modal 對話框搶前景+焦點，否則 X11 輸入進主窗
+        // （第十八輪 TetWin/Kloks 點擊無反應）
+        if (modal) {
+            HWND top = frame ? frame : hwnd;
+            BringWindowToTop(top);
+            SetForegroundWindow(top);
+            SetActiveWindow(top);
+            if (firstFocus) SetFocus(firstFocus);
+        }
     }
     {
         HDC dc = GetDC(hwnd);
@@ -6331,7 +6521,6 @@ static bool g_hardwareInput = true;
 static uint32_t g_msgExtraInfo = 0;
 struct DeferItem { HWND hwnd, after; int x, y, cx, cy; UINT flags; };
 static std::map<uint16_t, std::vector<DeferItem>> g_deferPos;
-static std::map<uint16_t, HWND> g_sysMenus;  // guest menu -> 宿主視窗
 static std::map<uint16_t, FILE*> g_commFiles;
 static std::string GuestPath(const std::string& p) {
     std::string r = p;
@@ -6990,8 +7179,12 @@ static bool DispatchApi7(const std::string& name, const Import& im,
         if (!h) { out = 0; return true; }
         HWND target = h;
         auto fit = g_childToFrame.find(h);
+        // 有移動或改尺寸或顯示/隱藏都轉 frame（第十八輪 OWL：
+        // 只改尺寸 NOMOVE 時舊碼改 child、frame 不長大裁掉面板）
         if (fit != g_childToFrame.end() &&
-            !(a.Word(6) & SWP_NOMOVE)) target = fit->second;
+            (!(a.Word(6) & SWP_NOMOVE) || !(a.Word(6) & SWP_NOSIZE) ||
+             (a.Word(6) & (SWP_SHOWWINDOW | SWP_HIDEWINDOW))))
+            target = fit->second;
         Logf("[API] SetWindowPos guest=%04X x=%d y=%d cx=%d cy=%d flags=%04X\n",
              a.Word(0), (int16_t)a.Word(2), (int16_t)a.Word(3),
              (int16_t)a.Word(4), (int16_t)a.Word(5), a.Word(6));
@@ -7026,7 +7219,8 @@ static bool DispatchApi7(const std::string& name, const Import& im,
         HWND deferTarget = HostHwnd(a.Word(1));
         auto dfit = g_childToFrame.find(deferTarget);
         if (dfit != g_childToFrame.end() &&
-            !(a.Word(7) & SWP_NOMOVE))
+            (!(a.Word(7) & SWP_NOMOVE) || !(a.Word(7) & SWP_NOSIZE) ||
+             (a.Word(7) & (SWP_SHOWWINDOW | SWP_HIDEWINDOW))))
             deferTarget = dfit->second;
         it->second.push_back({deferTarget,
                               HostInsertAfter(a.Word(2)),
@@ -7352,7 +7546,8 @@ static bool DispatchApi7(const std::string& name, const Import& im,
         if (!dlg) { out = modal ? 0xFFFF : 0; return true; }
         if (!modal) { out = GuestHwnd(dlg); return true; }
         // modal 迴圈（與 DialogBox 相同作法）
-        if (parent) EnableWindow(parent, FALSE);
+        // 不 disable parent：Wine 會連帶禁用 owned 對話框，
+        // 按鈕點不動（第十八輪 TetWin/Kloks）；modal 迴圈已阻擋 guest
         MSG msg{};
         while (!g_dialogs[dlg].ended && GetMessageW(&msg, nullptr, 0, 0)) {
             TranslateMessage(&msg);
@@ -7547,6 +7742,12 @@ static bool DispatchApi7(const std::string& name, const Import& im,
         if (h == (int16_t)0x8000) h = CW_USEDEFAULT;
         Logf("[API] CreateWindowEx class=%ls title=%ls style=%08lX x=%d y=%d w=%d h=%d parent=%04X\n",
              wcls.c_str(), title.c_str(), style, x, y, w, h, a.Word(8));
+        // CW 慣用法（第十八輪 atimer）：x=CW 時 y 忽略、w=CW 時
+        // h 忽略，系統給預設；不處理則 h=0 幾何塌陷只剩一線
+        if (!parent && !(style & WS_CHILD)) {
+            if (x == CW_USEDEFAULT) y = CW_USEDEFAULT;
+            if (w == CW_USEDEFAULT) h = CW_USEDEFAULT;
+        }
         if (!parent) {  // CW_USEDEFAULT 在 Wine popup 會放到畫面外，給固定位置
             if (x == CW_USEDEFAULT) x = 60;
             if (y == CW_USEDEFAULT) y = 40;
@@ -7677,8 +7878,10 @@ static bool DispatchApi7(const std::string& name, const Import& im,
             g_childToFrame[hwnd] = frame;
         } else {
             hwnd = CreateWindowExW(a.Dword(0), HostClassName(wcls).c_str(), title.c_str(),
-                                   style, x, y, w, h, parent, nullptr,
-                                   g_inst, gc);
+                                   style, x, y,
+                                   w == CW_USEDEFAULT ? 560 : w,
+                                   h == CW_USEDEFAULT ? 400 : h,
+                                   parent, nullptr, g_inst, gc);
             if (!hwnd) { out = 0; return true; }
         }
         if (gc) g_windowClass[hwnd] = gc;
@@ -7713,6 +7916,7 @@ static bool DispatchApi7(const std::string& name, const Import& im,
         if (pSel == SEL_THUNK || !pSel) {
             // 指向 DefWindowProc thunk 等：轉宿主預設處理
             HWND h = HostHwnd(a.Word(1));
+            if (h && PaintIconicDefault(h, a.Word(2))) { out = 0; return true; }
             out = h ? (uint32_t)DefWindowProcW(h, a.Word(2), a.Word(3),
                                                (LPARAM)a.Dword(4))
                     : 0;
@@ -13113,13 +13317,15 @@ struct VbControl { std::string name; int x, y, w, h; };
 struct VbMenuItem {
     std::string text;
     bool top = false;    // 頂層
-    bool popup = false;  // 頂層子選單（07 FF FF）
+    bool popup = false;  // 子選單（07 FF FF）
     bool separator = false;
+    bool checked = false;
+    int depth = 0;       // 第十八輪 stack parser
 };
 struct VbForm {
     std::string caption;
     int w = 640, h = 480;
-    uint32_t bgColor = 0x008000;  // BGR，預設綠（牌桌）
+    uint32_t bgColor = 0xC0C0C0;  // BGR，無 BackColor 預設 VB button face 灰
     std::vector<VbControl> controls;
     std::vector<VbMenuItem> menuItems;   // 選單樹（檔案順序）
     std::vector<std::string> labels;     // FF 00 文字（標題等）
@@ -13138,7 +13344,7 @@ static bool ParseVbForm(const std::vector<uint8_t>& d, VbForm& f) {
     bool found = false;
     for (size_t i = 0; i + 24 < d.size() && i < 256 && !found; ++i) {
         std::string caption;
-        uint32_t bg = 0x008000;
+        uint32_t bg = 0xC0C0C0;
         size_t q = i;
         if (d[q] == 0xFF && d[q + 1] == 0x00) {
             int len = d[q + 2];
@@ -13166,24 +13372,72 @@ static bool ParseVbForm(const std::vector<uint8_t>& d, VbForm& f) {
     }
     if (!found) return false;
     // 控制項與選單/標籤掃描
-    for (size_t i = 0; i + 24 < d.size(); ++i) {
-        // 選單：13 FF 03 len caption
-        if (d[i] == 0x13 && d[i + 1] == 0xFF && d[i + 2] == 0x03) {
-            int len = d[i + 3];
-            if (VbPrintable(&d[i + 4], len) && i + 4 + len + 3 <= d.size()) {
-                size_t q = i + 4 + len;
-                // 07 FF FF=頂層子選單，05 00 FF=頂層葉項目，
-                // FF 01=子選單葉項目，06 FF FF=分隔線（靜態歸納）
-                VbMenuItem mi;
-                mi.text.assign((const char*)&d[i + 4], len);
-                mi.popup = d[q] == 0x07 && d[q + 1] == 0xFF && d[q + 2] == 0xFF;
-                mi.top = mi.popup ||
-                         (d[q] == 0x05 && d[q + 1] == 0x00 && d[q + 2] == 0xFF);
-                mi.separator = mi.text == "-";
-                f.menuItems.push_back(mi);
+    // 選單 stack parser（第十八輪）：記錄 13 FF 03 len caption /
+    // 13 FF 01 idx16 03 len caption（陣列項目）/ 13 FF 06 分隔線；
+    // caption 後屬性 07 FF FF=popup、04 FF FF=checked、
+    // 06 FF FF=separator；trailing 中 02 前連續 03 個數=dedent
+    // 層數（Scribble/Russpad/GOLF 原始 bytes 對照證實）
+    {
+        int container = 0;
+        for (size_t i = 0; i + 6 < d.size(); ++i) {
+            if (d[i] != 0x13 || d[i + 1] != 0xFF) continue;
+            size_t capPos = 0;
+            int len = 0;
+            bool isSepRec = false;
+            if (d[i + 2] == 0x03) {
+                len = d[i + 3];
+                capPos = i + 4;
+            } else if (d[i + 2] == 0x01 && i + 7 < d.size() &&
+                       d[i + 5] == 0x03) {
+                len = d[i + 6];
+                capPos = i + 7;
+            } else if (d[i + 2] == 0x06) {
+                isSepRec = true;
+                capPos = i + 3;
+            } else continue;
+            if (!isSepRec &&
+                (!VbPrintable(&d[capPos], len) ||
+                 capPos + len + 3 > d.size()))
+                continue;
+            size_t q = capPos + len;
+            VbMenuItem mi;
+            if (!isSepRec) mi.text.assign((const char*)&d[capPos], len);
+            mi.popup = q + 2 < d.size() && d[q] == 0x07 &&
+                       d[q + 1] == 0xFF && d[q + 2] == 0xFF;
+            mi.checked = q + 2 < d.size() && d[q] == 0x04 &&
+                         d[q + 1] == 0xFF && d[q + 2] == 0xFF;
+            mi.separator = isSepRec || mi.text == "-" ||
+                           (q + 2 < d.size() && d[q] == 0x06 &&
+                            d[q + 1] == 0xFF && d[q + 2] == 0xFF);
+            mi.depth = container;
+            mi.top = container == 0;
+            f.menuItems.push_back(mi);
+            if (mi.popup) container++;
+            // dedent：先解析屬性串流（07/04/06 FF FF、05 00、
+            // FF 01 xx xx、08 xx 00、FF xx），其後連續 03 個數
+            // 為 dedent 層數（第十八輪原始 bytes 對照）
+            int dedent = 0;
+            {
+                size_t k = q;
+                for (int attr = 0; attr < 4 && k + 1 < d.size(); ++attr) {
+                    if ((d[k] == 0x07 || d[k] == 0x04 || d[k] == 0x06) &&
+                        d[k + 1] == 0xFF && k + 2 < d.size() &&
+                        d[k + 2] == 0xFF) { k += 3; continue; }
+                    if (d[k] == 0x05 && d[k + 1] == 0x00) { k += 2; continue; }
+                    if (d[k] == 0x08 && k + 2 < d.size() &&
+                        d[k + 2] == 0x00) { k += 3; continue; }
+                    if (d[k] == 0xFF && d[k + 1] == 0x01 &&
+                        k + 3 < d.size()) { k += 4; continue; }
+                    if (d[k] == 0xFF && d[k + 1] != 0x03) { k += 2; continue; }
+                    break;
+                }
+                while (k < d.size() && d[k] == 0x03) { dedent++; k++; }
             }
-            continue;
+            container = std::max(0, container - dedent);
+            i = q;  // 跳過本記錄 caption，避免重複命中
         }
+    }
+    for (size_t i = 0; i + 24 < d.size(); ++i) {
         if (d[i] != 0xFF) continue;
         int len = d[i + 1];
         if (len < 3 || len > 30 || i + 2 + len + 12 > d.size()) continue;
@@ -13340,7 +13594,9 @@ static LRESULT CALLBACK VbFormWndProc(HWND hwnd, UINT msg, WPARAM wp,
 static bool RunVbFormSubset(const std::string& module) {
     VbForm best;
     bool have = false;
-    for (auto& r : g_ne.resources) {
+    size_t bestResIdx = 0;
+    for (size_t ri = 0; ri < g_ne.resources.size(); ++ri) {
+        auto& r = g_ne.resources[ri];
         if (r.type != 10 || r.data.size() < 512) continue;  // RT_RCDATA
         VbForm f;
         if (!ParseVbForm(r.data, f)) continue;
@@ -13356,7 +13612,7 @@ static bool RunVbFormSubset(const std::string& module) {
         // 選啟動表單：RCDATA 第一張表單（第十六輪靜態證實
         // GOLF/DUCKHUNT 皆第一張為啟動表單；舊面積最大選到
         // DUCK 主遊戲表單而非 Startup）
-        if (!have) { best = f; have = true; }
+        if (!have) { best = f; have = true; bestResIdx = ri; }
     }
     if (!have) return false;
     g_vbForm = best;
@@ -13366,10 +13622,13 @@ static bool RunVbFormSubset(const std::string& module) {
     g_vbBg = nullptr;
     if (best.controls.size() < 4) {
         long bestArea = 0;
-        for (auto& r : g_ne.resources) {
+        for (size_t ri = 0; ri < g_ne.resources.size(); ++ri) {
+            auto& r = g_ne.resources[ri];
             std::vector<std::vector<uint8_t>> cands;
             if (r.type == 2) cands.push_back(r.data);
-            if (r.type == 10) {
+            // 背景圖限選中表單自己的 RCDATA（第十八輪 Russpad：
+            // About 表單教堂圖被誤選為主表單背景）
+            if (r.type == 10 && ri == bestResIdx) {
                 for (size_t i = 0; i + 54 < r.data.size(); ++i) {
                     if (r.data[i] != 'B' || r.data[i + 1] != 'M') continue;
                     uint32_t fsize = Rd32(r.data, i + 2);
@@ -13406,23 +13665,23 @@ static bool RunVbFormSubset(const std::string& module) {
     HMENU menu = nullptr;
     if (!best.menuItems.empty()) {
         menu = CreateMenu();
-        HMENU sub = nullptr;
+        std::vector<HMENU> stack{menu};
         for (size_t i = 0; i < best.menuItems.size(); ++i) {
             auto& mi = best.menuItems[i];
-            if (mi.top && mi.popup) {
-                sub = CreatePopupMenu();
-                AppendMenuW(menu, MF_POPUP, (UINT_PTR)sub,
+            int depth = std::min<int>(mi.depth, (int)stack.size() - 1);
+            stack.resize(depth + 1);
+            HMENU parentMenu = stack[depth];
+            if (mi.popup) {
+                HMENU sub = CreatePopupMenu();
+                AppendMenuW(parentMenu, MF_POPUP, (UINT_PTR)sub,
                             ToWide(mi.text).c_str());
-            } else if (mi.top) {
-                sub = nullptr;
-                AppendMenuW(menu, MF_STRING, 1000 + i,
-                            ToWide(mi.text).c_str());
-            } else if (sub) {
-                if (mi.separator)
-                    AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
-                else
-                    AppendMenuW(sub, MF_STRING, 1000 + i,
-                                ToWide(mi.text).c_str());
+                stack.push_back(sub);
+            } else if (mi.separator) {
+                if (depth > 0) AppendMenuW(parentMenu, MF_SEPARATOR, 0, nullptr);
+            } else {
+                AppendMenuW(parentMenu,
+                            MF_STRING | (mi.checked ? MF_CHECKED : 0),
+                            1000 + i, ToWide(mi.text).c_str());
             }
         }
     }
@@ -13725,6 +13984,12 @@ static uint32_t DispatchApi(const Import& im) {
         if (h == (int16_t)0x8000) h = CW_USEDEFAULT;
         Logf("[API] CreateWindow class=%ls title=%ls style=%08lX x=%d y=%d w=%d h=%d parent=%04X\n",
              wcls.c_str(), title.c_str(), style, x, y, w, h, a.Word(7));
+        // CW 慣用法（第十八輪 atimer）：x=CW 時 y 忽略、w=CW 時
+        // h 忽略，系統給預設；不處理則 h=0 幾何塌陷只剩一線
+        if (!parent && !(style & WS_CHILD)) {
+            if (x == CW_USEDEFAULT) y = CW_USEDEFAULT;
+            if (w == CW_USEDEFAULT) h = CW_USEDEFAULT;
+        }
         if (!parent) {  // CW_USEDEFAULT 在 Wine popup 會放到畫面外，給固定位置
             if (x == CW_USEDEFAULT) x = 60;
             if (y == CW_USEDEFAULT) y = 40;
@@ -13936,10 +14201,56 @@ static uint32_t DispatchApi(const Import& im) {
              a.Word(0), a.Word(1), (void*)h);
         if (!h) return 0;
         auto fit = g_childToFrame.find(h);
+        // virtual iconic proxy（第十八輪 WinPong）：無 WS_CAPTION
+        // 的頂層視窗最小化時宿主真最小化、Wine 無圖示區且不送
+        // paint，guest 永遠等不到 iconic 通知啟動 timer。最小化
+        // 當下才包 Win31Frame 並登記，之後走 frame iconic 路徑。
+        if (fit == g_childToFrame.end() && g_win31Frame &&
+            (a.Word(1) == SW_MINIMIZE || a.Word(1) == SW_SHOWMINIMIZED ||
+             a.Word(1) == SW_SHOWMINNOACTIVE) &&
+            !GetParent(h) &&
+            !(GetWindowLongW(h, GWL_STYLE) & WS_CHILD) &&
+            GetWindowTextLengthW(h) > 0) {
+            wchar_t title[128] = {};
+            GetWindowTextW(h, title, 127);
+            WNDCLASSW fc{};
+            fc.style = CS_DBLCLKS;
+            fc.lpfnWndProc = FrameWndProc;
+            fc.hInstance = g_inst;
+            fc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            fc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+            fc.lpszClassName = L"Win31Frame";
+            RegisterClassW(&fc);
+            HWND frame = CreateWindowExW(0, L"Win31Frame", title,
+                                         WS_POPUP, 0, 0, 160, 64, nullptr,
+                                         nullptr, g_inst, nullptr);
+            if (frame) {
+                SetParent(h, frame);
+                SetWindowLongW(h, GWL_STYLE,
+                               (GetWindowLongW(h, GWL_STYLE) &
+                                ~WS_POPUP) | WS_CHILD | WS_VISIBLE);
+                FrameInfo fi;
+                fi.child = h;
+                fi.guestStyle = WS_SYSMENU;
+                g_frames[frame] = fi;
+                g_childToFrame[h] = frame;
+                fit = g_childToFrame.find(h);
+                Logf("[FRAME] virtual iconic proxy 建立 guest=%04X\n",
+                     a.Word(0));
+            }
+        }
         BOOL r;
         if (fit != g_childToFrame.end()) {
             ShowWindow(h, SW_SHOW);
             r = FrameShowWindow(fit->second, a.Word(1));
+            if (a.Word(1) == SW_MINIMIZE ||
+                a.Word(1) == SW_SHOWMINIMIZED ||
+                a.Word(1) == SW_SHOWMINNOACTIVE) {
+                // iconic 通知（第十八輪）：桌面型程式靠此啟動
+                SendMessageW(h, WM_SIZE, SIZEICONIC, 0);
+                SendMessageW(h, WM_PAINTICON, 0, 0);
+                InvalidateRect(h, nullptr, TRUE);
+            }
             // 第十五輪：首次顯示補送 WM_SIZE+WM_ACTIVATE。
             // SendWmCreate 的早期 WM_SIZE 在 guest CreateWindow
             // 回傳前、全域 HWND 未存入，幾何算成 0（SPIRO 全黑）；
@@ -14076,6 +14387,23 @@ static uint32_t DispatchApi(const Import& im) {
         ApiArgs a({2, 2, 2, 4});
         HWND h = HostHwnd(a.Word(0));
         if (!h) return 0;
+        if (PaintIconicDefault(h, a.Word(1))) return 0;
+        // SC_* 預設處理轉 frame（child 宿主 DefWindowProc 無效）
+        if (a.Word(1) == WM_SYSCOMMAND) {
+            auto fit = g_childToFrame.find(h);
+            if (fit != g_childToFrame.end()) {
+                switch (a.Word(2) & 0xFFF0) {
+                    case SC_MINIMIZE:
+                        FrameShowWindow(fit->second, SW_MINIMIZE); return 0;
+                    case SC_MAXIMIZE:
+                        FrameShowWindow(fit->second, SW_MAXIMIZE); return 0;
+                    case SC_RESTORE:
+                        FrameShowWindow(fit->second, SW_RESTORE); return 0;
+                    case SC_CLOSE:
+                        PostMessageW(fit->second, WM_CLOSE, 0, 0); return 0;
+                }
+            }
+        }
         return (uint32_t)DefWindowProcW(h, a.Word(1), a.Word(2),
                                         (LPARAM)a.Dword(3));
     }
@@ -14817,7 +15145,8 @@ static uint32_t DispatchApi(const Import& im) {
         if (!dlg) return 0xFFFF;
         if (!modal) return GuestHwnd(dlg);
         // modal 迴圈
-        if (parent) EnableWindow(parent, FALSE);
+        // 不 disable parent：Wine 會連帶禁用 owned 對話框，
+        // 按鈕點不動（第十八輪 TetWin/Kloks）；modal 迴圈已阻擋 guest
         MSG msg;
         while (g_dialogs.count(dlg) && !g_dialogs[dlg].ended) {
             if (!GetMessageW(&msg, nullptr, 0, 0)) {
@@ -14830,7 +15159,6 @@ static uint32_t DispatchApi(const Import& im) {
         int result = g_dialogs.count(dlg) ? g_dialogs[dlg].result : 0;
         g_dialogs.erase(dlg);
         if (parent) {
-            EnableWindow(parent, TRUE);
             SetForegroundWindow(parent);
         }
         return (uint16_t)result;
@@ -15288,6 +15616,11 @@ static uint32_t DispatchApi(const Import& im) {
             else if (a.Word(1) == VERTRES) v = 600;
             else if (a.Word(1) == LOGPIXELSX || a.Word(1) == LOGPIXELSY)
                 v = 96;
+            // 256 色 VGA 一致性（第十八輪）：宿主真彩色 BITSPIXEL=24/32
+            // 使 guest 算 2^BITSPIXEL 轉 16-bit Integer 溢位
+            // （Amazeing TP Runtime error 207）；Win3.1 VGA 為 8/1
+            else if (a.Word(1) == BITSPIXEL) v = 8;
+            else if (a.Word(1) == PLANES) v = 1;
         }
         return (uint16_t)v;
     }
@@ -17060,21 +17393,33 @@ static uint32_t DispatchApi(const Import& im) {
         if (it == g_classes.end() && !hostOk) return 0;
         // WNDCLASS16: style, lpfn(4), cbCls, cbWnd, hInst, hIcon,
         //             hCursor, hbr, menuName(4), className(4)
-        g_mem.Write16(sel, off, (uint16_t)hostWc.style);
+        // 回 guest 類別值（第十八輪 chinasol 分析：cbCls/WndExtra
+        // 寫死 0、style/brush 用宿主值，VB 探測範本可能受影響）
+        g_mem.Write16(sel, off, it != g_classes.end()
+                                    ? it->second.classStyle
+                                    : (uint16_t)hostWc.style);
         g_mem.Write16(sel, (uint16_t)(off + 2),
                       it != g_classes.end() ? it->second.wndProcOff : 0);
         g_mem.Write16(sel, (uint16_t)(off + 4),
                       it != g_classes.end() ? it->second.wndProcSel : 0);
-        g_mem.Write16(sel, (uint16_t)(off + 6), 0);
-        g_mem.Write16(sel, (uint16_t)(off + 8), 0);
+        g_mem.Write16(sel, (uint16_t)(off + 6),
+                      it != g_classes.end() ? (uint16_t)it->second.cbClsExtra : 0);
+        g_mem.Write16(sel, (uint16_t)(off + 8),
+                      it != g_classes.end() ? (uint16_t)it->second.cbWndExtra : 0);
         g_mem.Write16(sel, (uint16_t)(off + 10), a.Word(0));
         g_mem.Write16(sel, (uint16_t)(off + 12),
                       it != g_classes.end() ? it->second.icon : 0);
         g_mem.Write16(sel, (uint16_t)(off + 14),
                       it != g_classes.end() ? it->second.cursor : 0);
         g_mem.Write16(sel, (uint16_t)(off + 16),
-                      (uint16_t)(UINT_PTR)hostWc.hbrBackground);
-        g_mem.Write32(sel, (uint16_t)(off + 18), 0);
+                      it != g_classes.end() ? it->second.hbrBackground
+                                            : (uint16_t)(UINT_PTR)hostWc.hbrBackground);
+        if (it != g_classes.end())
+            g_mem.Write32(sel, (uint16_t)(off + 18),
+                          ((uint32_t)it->second.menuSel << 16) |
+                              it->second.menuOff);
+        else
+            g_mem.Write32(sel, (uint16_t)(off + 18), 0);
         uint16_t nSel, nOff; a.FarPtr(1, nSel, nOff);
         g_mem.Write16(sel, (uint16_t)(off + 22), nOff);
         g_mem.Write16(sel, (uint16_t)(off + 24), nSel);
@@ -17157,7 +17502,15 @@ static uint32_t DispatchApi(const Import& im) {
     if (name == "WindowFromPoint") {
         ApiArgs a({4});
         POINT pt{(int16_t)LOWORD(a.Dword(0)), (int16_t)HIWORD(a.Dword(0))};
-        return GuestHwnd(WindowFromPoint(pt));
+        HWND hit = WindowFromPoint(pt);
+        // 正規化（第十八輪 Worm）：宿主回未知視窗/NULL 時回桌面，
+        // guest 以 ==GetDesktopWindow() 判定桌面，Wine rootless
+        // 回傳值不一致使 IsOnDesktop 永遠失敗、蟲從未畫出。
+        // 已知 guest/frame/control 視窗才回該視窗（明標降級：
+        // layer 內無其他 guest 程式，近似 Win3.1 空桌面）
+        if (!hit || !g_hwndRev.count(hit))
+            return GuestHwnd(GetDesktopWindow());
+        return GuestHwnd(hit);
     }
     // --- 第五輪：MDI ---
     if (name == "DefFrameProc") {
