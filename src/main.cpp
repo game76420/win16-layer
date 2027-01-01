@@ -2798,6 +2798,8 @@ static bool LoadNE(const std::string& path, std::string& err) {
 }
 
 // guest DLL 載入：同目錄找 .DLL，遞迴解析 import，呼叫 LibEntry
+static uint16_t g_pendingDI=0,g_pendingSI=0,g_pendingBX=0,g_pendingCX=0,g_pendingES=0;
+static bool g_pendingRegs=false;
 static NeModule* LoadGuestDll(const std::string& nameOrPath, std::string& err) {
     std::string base = ModuleBaseName(nameOrPath);
     for (auto& dll : g_dlls) {
@@ -2877,6 +2879,13 @@ static NeModule* LoadGuestDll(const std::string& nameOrPath, std::string& err) {
         dll->entrySeg <= (int)dll->segSelectors.size()) {
         dll->entryCalled = true;
         uint16_t dataSel = dll->DataSel();
+        // 第二十輪：MS C/MFC LibEntry 以暫存器取參數（DI=hInstance
+        // SI=0 BX=stack CX=heap ES=PSP），堆疊參數被忽略；舊版
+        // 全 0 使 guest DLL hInstance 全域=0（CT 系列 bitmap 全
+        // 找不到、USERFONT WIFEMAN 回 0 根因）
+        g_pendingDI=dll->handle; g_pendingSI=0;
+        g_pendingBX=dll->stackSize; g_pendingCX=dll->heapSize;
+        g_pendingES=0x0AB0; g_pendingRegs=true;
         uint32_t r = CallGuestDS(dll->segSelectors[dll->entrySeg - 1],
                                  dll->entryOff,
                                  {dll->handle, dataSel, dll->heapSize, 0, 0},
@@ -2963,6 +2972,11 @@ static uint32_t CallGuestDS(uint16_t sel, uint16_t off,
     c.DS() = dsSel ? dsSel : saved.DS();
     c.ES() = c.DS();
     c.AX() = c.DS();  // exported proc 入口 AX=DGROUP（Delphi/Borland 慣例）
+    if (g_pendingRegs) {
+        c.DI()=g_pendingDI; c.SI()=g_pendingSI; c.BX()=g_pendingBX;
+        c.CX()=g_pendingCX; if(g_pendingES) c.ES()=g_pendingES;
+        g_pendingRegs=false;
+    }
     // 回呼 stack 在 DGROUP 內（SS=DS）：Delphi/Borland exported proc
     // 以 mov ax,ss / mov ds,ax 取 DGROUP，獨立 stack selector 會讓
     // DS 指向空 segment（PCMag Checkers 實測跳 0000:0000）。
@@ -3192,6 +3206,7 @@ static uint16_t GlobalHandleNorm(uint16_t h) {
 struct LocalBlock { uint16_t size = 0; bool used = false; };
 static std::map<uint16_t, LocalBlock> g_localBlocks;
 static uint16_t g_localHeapNext = 0x2000;
+static uint32_t g_localHeapCeiling = 0xA000;
 // LocalInit 明確建立的 per-segment heap（VB 表單 heap：GlobalAlloc
 // 小 segment + LocalInit 後以 DS=該 segment 呼叫 LocalAlloc；
 // 回傳主 heap 大 offset 會被 VB 判定超出 heap -> Out of memory，
@@ -3264,7 +3279,7 @@ static uint16_t GuestLocalAlloc(uint16_t flags, uint16_t size) {
     }
     uint16_t off = g_localHeapNext;
     uint16_t alloc = (uint16_t)((size + 15) & ~15);
-    if ((uint32_t)off + alloc > 0xA000) return 0; // 主 stack 下限
+    if ((uint32_t)off + alloc > g_localHeapCeiling) return 0; // heap 上限（第二十輪依 NE header）
     Logf("[MEM] LocalAlloc size=%u -> off=%04X\n", size, off);
     g_localHeapNext = off + alloc;
     if (g_mem.Size(sel) < g_localHeapNext)
@@ -5145,6 +5160,11 @@ static std::string OrdinalName(const std::string& modIn, int ord) {
         {"USER", 466, "DrawFocusRect"}, {"USER", 471, "lstrcmpi"}, {"USER", 472, "AnsiNext"}, 
         {"USER", 473, "AnsiPrev"}, {"USER", 475, "SetScrollInfo"}, {"USER", 476, "GetScrollInfo"}, 
         {"USER", 479, "MenuItemFromPoint"}, {"USER", 482, "EnableScrollBar"}, {"USER", 483, "SystemParametersInfo"}, 
+        {"CTL3D", 1, "Ctl3dGetVer"}, {"CTL3D", 2, "Ctl3dRegister"},
+        {"CTL3D", 3, "Ctl3dAutoSubclass"}, {"CTL3D", 4, "Ctl3dUnregister"},
+        {"CTL3D", 5, "Ctl3dSubclassDlg"}, {"CTL3D", 6, "Ctl3dSubclassCtl"},
+        {"CTL3D", 7, "Ctl3dCtlColor"}, {"CTL3D", 12, "Ctl3dSubclassDlgEx"},
+        {"CTL3D", 16, "Ctl3dCtlColorEx"},
         {"USER", 499, "WNetErrorText"}, {"USER", 501, "WNetOpenJob"},
         {"USER", 502, "WNetCloseJob"}, {"USER", 503, "WNetAbortJob"},
         {"USER", 504, "WNetHoldJob"}, {"USER", 505, "WNetReleaseJob"},
@@ -6023,6 +6043,10 @@ static HWND CreateDialogFromTemplate(const std::vector<uint8_t>& d,
     }
     // dialog unit -> pixel（近似：x*2, y*2）
     int px = x * 2, py = y * 2, pw = cx * 2, ph = cy * 2;
+    // CW_USEDEFAULT（0x8000）座標正規化（SOUNDREC 主對話框
+    // x=-32768 落到螢幕外，第二十輪）
+    if (x == -32768 || x == 0x8000) px = 60;
+    if (y == -32768 || y == 0x8000) py = 40;
     if (pw <= 0) pw = 400;
     if (ph <= 0) ph = 300;
     // WS_CHILD modeless dialog（BizWiz Untitled 計算機）：frame
@@ -6042,7 +6066,7 @@ static HWND CreateDialogFromTemplate(const std::vector<uint8_t>& d,
     static bool dlgClassReg = false;
     if (!dlgClassReg) {
         WNDCLASSW wc{};
-        wc.style = CS_DBLCLKS;
+        wc.style = CS_DBLCLKS | CS_SAVEBITS;
         wc.lpfnWndProc = HostWndProc;
         wc.hInstance = g_inst;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
@@ -6429,16 +6453,58 @@ static uint16_t GuestFindAtom(const std::string& name) {
 
 // INI 讀寫自行實作：Win16 INI 是 ANSI（Big5）檔案，直接保留位元組，
 // 不經宿主 GetPrivateProfileStringW（Wine/Win11 會以系統 ANSI 轉換遺失繁中）
+static std::string TrimIni(const std::string& v);
+static std::vector<std::string> ReadIniLines(const std::string& path);
 static std::string IniPathStr(const std::string& file) {
     std::string f = file.empty() ? "WIN.INI" : file;
     if (f.find('\\') == std::string::npos &&
         f.find('/') == std::string::npos &&
         !(f.size() > 1 && f[1] == ':')) {
+        // 裸檔名：exe 目錄優先，其次逐層往上找 WINDOWS 目錄
+        // （Win16 裸 profile 名解析到 Windows 目錄；SB16 程式
+        // 在 WINAPPL 讀不到 WINDOWS/SYSTEM.INI，第二十輪）
         size_t slash = g_ne.path.find_last_of("\\/");
-        if (slash != std::string::npos)
-            f = g_ne.path.substr(0, slash + 1) + f;
+        std::string dir = slash == std::string::npos
+                              ? "" : g_ne.path.substr(0, slash + 1);
+        std::string cand = dir + f;
+        FILE* fp = fopen(cand.c_str(), "rb");
+        if (fp) { fclose(fp); return cand; }
+        std::string d = dir;
+        for (int up = 0; up < 4 && !d.empty(); ++up) {
+            for (const char* sub : {"WINDOWS/", "windows/", ""}) {
+                std::string c2 = d + sub + f;
+                fp = fopen(c2.c_str(), "rb");
+                if (fp) { fclose(fp); return c2; }
+            }
+            size_t s2 = d.find_last_of("\\/", d.size() - 2);
+            if (s2 == std::string::npos) break;
+            d = d.substr(0, s2 + 1);
+        }
+        return cand;
     }
     return f;
+}
+// INI 列舉（第二十輪）：section=NULL 列段名、key=NULL 列 key 名
+static std::vector<std::string> IniEnum(const std::string& file,
+                                        const std::string* section) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (auto& line : ReadIniLines(IniPathStr(file))) {
+        std::string t = TrimIni(line);
+        if (t.empty() || t[0] == ';') continue;
+        if (t[0] == '[') {
+            size_t close = t.find(']');
+            cur = close == std::string::npos ? "" : TrimIni(t.substr(1, close - 1));
+            if (!section && !cur.empty()) out.push_back(cur);
+            continue;
+        }
+        if (section && UpperStr(cur) == UpperStr(*section)) {
+            size_t eq = t.find('=');
+            std::string k = TrimIni(eq == std::string::npos ? t : t.substr(0, eq));
+            if (!k.empty()) out.push_back(k);
+        }
+    }
+    return out;
 }
 static std::string TrimIni(const std::string& v) {
     size_t b = v.find_first_not_of(" \t\r\n");
@@ -7231,6 +7297,12 @@ static bool DispatchApi7(const std::string& name, const Import& im,
                 setCarry(false);
                 break;
             }
+            case 0x45: case 0x46: {  // dup handle（Leonardo swap，第二十輪）
+                auto fit = g_dosFiles.find(c.BX());
+                if (fit == g_dosFiles.end()) { c.cf = true; c.AX() = 6; break; }
+                int h = ah == 0x46 ? c.CX() : g_dosNextHandle++;
+                g_dosFiles[h] = fit->second;
+                c.AX() = (uint16_t)h; c.cf = false; break; }
             case 0x41: {  // 刪除 DS:DX
                 std::string name = g_mem.ReadStr(c.DS(), c.DX());
                 std::string path = name.find(':') == std::string::npos
@@ -7913,12 +7985,25 @@ static bool DispatchApi7(const std::string& name, const Import& im,
                      (unsigned)msg.wParam, (void*)msg.hwnd);
                 msg.hwnd = dlg;
             }
+            // modal 期間暫緩 owner paint（TetWin nag 巢狀重入，
+            // 第二十輪）：真 Win3.1 modal disable owner 且
+            // CS_SAVEBITS 不失效 update region
+            if (msg.message == WM_PAINT && msg.hwnd != dlg &&
+                !IsChild(dlg, msg.hwnd)) {
+                auto fit2 = g_childToFrame.find(dlg);
+                HWND dlgFrame = fit2 == g_childToFrame.end()
+                                    ? nullptr : fit2->second;
+                if (msg.hwnd != dlgFrame) {
+                    ValidateRect(msg.hwnd, nullptr);
+                    continue;
+                }
+            }
             if (IsDialogMessageW(dlg, &msg)) continue;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
         int result = g_dialogs[dlg].result;
-        if (parent) EnableWindow(parent, TRUE);
+        if (parent) { EnableWindow(parent, TRUE); InvalidateRect(parent, nullptr, FALSE); }
         auto fit = g_childToFrame.find(dlg);
         if (fit != g_childToFrame.end()) DestroyWindow(fit->second);
         DestroyWindow(dlg);
@@ -9148,7 +9233,7 @@ static bool DispatchApi7GdiMm(const std::string& name, const Import& im,
         return true;
     }
     // ================= MMSYSTEM =================
-    if (name == "waveInGetNumDevs") { out = waveInGetNumDevs(); return true; }
+    if (name == "waveInGetNumDevs") { out = std::max<UINT>(waveInGetNumDevs(), 1); return true; }
     if (name == "waveOutGetDevCaps" || name == "waveInGetDevCaps" ||
         name == "midiOutGetDevCaps" || name == "midiInGetDevCaps" ||
         name == "auxGetDevCaps" || name == "joyGetDevCaps") {
@@ -9201,6 +9286,14 @@ static bool DispatchApi7GdiMm(const std::string& name, const Import& im,
             uint16_t g = g_nextHandle++;
             g_waveIns[g] = hwi;
             if (hSel) g_mem.Write16(hSel, hOff, g);
+        } else if (r != MMSYSERR_NOERROR) {
+            // 虛擬錄音裝置（第二十輪，無聲明標）：宿主無裝置時
+            // 接受 open，buffer 丟棄
+            uint16_t g = g_nextHandle++;
+            g_waveIns[g] = nullptr;
+            if (hSel) g_mem.Write16(hSel, hOff, g);
+            Logf("[MM] waveInOpen 虛擬裝置 guest=%04X\n", g);
+            r = MMSYSERR_NOERROR;
         }
         out = r;
         return true;
@@ -9210,6 +9303,10 @@ static bool DispatchApi7GdiMm(const std::string& name, const Import& im,
         ApiArgs a({2});
         auto it = g_waveIns.find(a.Word(0));
         if (it == g_waveIns.end()) { out = MMSYSERR_INVALHANDLE; return true; }
+        if (!it->second) {
+            if (name == "waveInClose") g_waveIns.erase(it);
+            out = MMSYSERR_NOERROR; return true;
+        }
         MMRESULT r = name == "waveInClose" ? waveInClose(it->second)
                      : name == "waveInStart" ? waveInStart(it->second)
                      : name == "waveInStop" ? waveInStop(it->second)
@@ -9225,6 +9322,16 @@ static bool DispatchApi7GdiMm(const std::string& name, const Import& im,
         auto it = g_waveIns.find(a.Word(0));
         if (it == g_waveIns.end()) { out = MMSYSERR_INVALHANDLE; return true; }
         uint16_t sel, off; a.FarPtr(1, sel, off);
+        if (!it->second) {  // 虛擬裝置
+            if (name == "waveInGetPosition" && sel) {
+                g_mem.Write16(sel, off, TIME_MS);
+                g_mem.Write32(sel, (uint16_t)(off + 2), 0);
+            }
+            if (name == "waveInPrepareHeader" && sel)
+                g_mem.Write32(sel, (uint16_t)(off + 16),
+                              g_mem.Read32(sel, (uint16_t)(off + 16)) | WHDR_PREPARED);
+            out = MMSYSERR_NOERROR; return true;
+        }
         if (name == "waveInGetPosition") {
             MMTIME mt{}; mt.wType = TIME_MS;
             MMRESULT r = waveInGetPosition(it->second, &mt, sizeof(mt));
@@ -9356,6 +9463,7 @@ static bool DispatchApi7GdiMm(const std::string& name, const Import& im,
         ApiArgs a({2});
         auto it = g_waveOuts.find(a.Word(0));
         if (it == g_waveOuts.end()) { out = MMSYSERR_INVALHANDLE; return true; }
+        if (!it->second) { out = MMSYSERR_NOERROR; return true; }
         out = name == "waveOutPause" ? waveOutPause(it->second)
               : name == "waveOutRestart" ? waveOutRestart(it->second)
                                          : waveOutBreakLoop(it->second);
@@ -9366,6 +9474,13 @@ static bool DispatchApi7GdiMm(const std::string& name, const Import& im,
         auto it = g_waveOuts.find(a.Word(0));
         if (it == g_waveOuts.end()) { out = MMSYSERR_INVALHANDLE; return true; }
         uint16_t sel, off; a.FarPtr(1, sel, off);
+        if (!it->second) {
+            if (sel) {
+                g_mem.Write16(sel, off, TIME_MS);
+                g_mem.Write32(sel, (uint16_t)(off + 2), 0);
+            }
+            out = MMSYSERR_NOERROR; return true;
+        }
         MMTIME mt{}; mt.wType = TIME_MS;
         MMRESULT r = waveOutGetPosition(it->second, &mt, sizeof(mt));
         if (sel) {
@@ -9375,9 +9490,36 @@ static bool DispatchApi7GdiMm(const std::string& name, const Import& im,
         out = r;
         return true;
     }
-    if (name == "midiOutGetNumDevs") { out = midiOutGetNumDevs(); return true; }
+    if (name == "midiOutGetNumDevs") { out = std::max<UINT>(midiOutGetNumDevs(), 1); return true; }
     if (name == "midiInGetNumDevs") { out = midiInGetNumDevs(); return true; }
-    if (name == "auxGetNumDevs") { out = auxGetNumDevs(); return true; }
+    if (name == "auxGetNumDevs") { out = std::max<UINT>(auxGetNumDevs(), 1); return true; }
+    // 虛擬 mixer 裝置子集（第二十輪 CTMIXER；無聲明標）
+    if (name.rfind("mixer", 0) == 0) {
+        Logf("[MM] %s 虛擬裝置子集\n", name.c_str());
+        if (name == "mixerGetNumDevs") { out = 1; return true; }
+        if (name == "mixerOpen") {
+            ApiArgs a({4, 4, 4, 4, 4});
+            uint16_t hSel, hOff; a.FarPtr(0, hSel, hOff);
+            if (hSel) g_mem.Write16(hSel, hOff, 0x6D01);
+            out = 0; return true;
+        }
+        if (name == "mixerClose" || name == "mixerSetControlDetails") {
+            out = 0; return true;
+        }
+        if (name == "mixerGetDevCaps") {
+            ApiArgs a({2, 4, 2});
+            uint16_t sel, off; a.FarPtr(1, sel, off);
+            if (sel) {
+                for (int i = 0; i < std::min<int>(a.Word(2), 64); ++i)
+                    g_mem.Write8(sel, (uint16_t)(off + i), 0);
+                WriteGuestStr(sel, (uint16_t)(off + 8), "Win16 Virtual Mixer", 32);
+            }
+            out = 0; return true;
+        }
+        // GetLineInfo/GetLineControls/GetControlDetails 等：
+        // 結構清零回成功，guest 以 0 條目走無控制項路徑
+        out = 0; return true;
+    }
     if (name == "joyGetNumDevs") { out = joyGetNumDevs(); return true; }
     if (name == "midiOutOpen" || name == "midiInOpen") {
         ApiArgs a({4, 2, 4, 4, 4});
@@ -9879,8 +10021,19 @@ static bool DispatchApi7GdiMm(const std::string& name, const Import& im,
         uint16_t nSel, nOff; a.FarPtr(2, nSel, nOff);
         wchar_t buf[256] = {};
         DWORD size = 256;
-        LONG r = RegEnumKeyExW(root, a.Dword(1), buf, &size, nullptr,
-                               nullptr, nullptr, nullptr);
+        // 跳過空名鍵（Wine HKCR 首鍵為空名，Win3.1 REG.DAT 無；
+        // REGEDIT 誤判錯誤框，第二十輪）
+        LONG r = ERROR_NO_MORE_ITEMS;
+        DWORD want = a.Dword(1), seen = 0;
+        for (DWORD idx = 0; idx < 4096; ++idx) {
+            size = 256; buf[0] = 0;
+            r = RegEnumKeyExW(root, idx, buf, &size, nullptr,
+                              nullptr, nullptr, nullptr);
+            if (r != ERROR_SUCCESS) break;
+            if (buf[0] == 0) continue;
+            if (seen++ == want) break;
+            r = ERROR_NO_MORE_ITEMS;
+        }
         if (r == ERROR_SUCCESS)
             WriteGuestStr(nSel, nOff, FromWide(buf),
                           (int)std::min<DWORD>(a.Dword(3), 256));
@@ -15585,6 +15738,19 @@ static uint32_t DispatchApi(const Import& im) {
                      (unsigned)msg.wParam, (void*)msg.hwnd);
                 msg.hwnd = dlg;
             }
+            // modal 期間暫緩 owner paint（TetWin nag 巢狀重入，
+            // 第二十輪）：真 Win3.1 modal disable owner 且
+            // CS_SAVEBITS 不失效 update region
+            if (msg.message == WM_PAINT && msg.hwnd != dlg &&
+                !IsChild(dlg, msg.hwnd)) {
+                auto fit2 = g_childToFrame.find(dlg);
+                HWND dlgFrame = fit2 == g_childToFrame.end()
+                                    ? nullptr : fit2->second;
+                if (msg.hwnd != dlgFrame) {
+                    ValidateRect(msg.hwnd, nullptr);
+                    continue;
+                }
+            }
             if (IsDialogMessageW(dlg, &msg)) continue;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -15593,6 +15759,7 @@ static uint32_t DispatchApi(const Import& im) {
         g_dialogs.erase(dlg);
         if (parent) {
             SetForegroundWindow(parent);
+            InvalidateRect(parent, nullptr, FALSE);
         }
         return (uint16_t)result;
     }
@@ -15975,7 +16142,16 @@ static uint32_t DispatchApi(const Import& im) {
             s.push_back((char)g_mem.Read8(sel, (uint16_t)(off + i)));
         std::wstring w = ToWide(s);
         SIZE sz{};
-        if (dc) GetTextExtentPoint32W(dc, w.c_str(), (int)w.size(), &sz);
+        if (dc) {
+            // 量測與繪字同字型（PACKAGER 壓扁，第二十輪）
+            HFONT use = nullptr, old = nullptr;
+            if (!DcHasGuestFont(dc)) {
+                use = DefaultTcFont();
+                old = (HFONT)SelectObject(dc, use);
+            }
+            GetTextExtentPoint32W(dc, w.c_str(), (int)w.size(), &sz);
+            if (use) { SelectObject(dc, old); DeleteObject(use); }
+        }
         return MAKELONG((uint16_t)sz.cx, (uint16_t)sz.cy);
     }
     if (name == "BitBlt") {
@@ -16159,13 +16335,33 @@ static uint32_t DispatchApi(const Import& im) {
         bool priv = name == "GetPrivateProfileString";
         ApiArgs a = priv ? ApiArgs({4, 4, 4, 4, 2, 4})
                          : ApiArgs({4, 4, 4, 4, 2});
+        uint16_t sSel, sOff, kSel, kOff;
+        a.FarPtr(0, sSel, sOff); a.FarPtr(1, kSel, kOff);
+        uint16_t sel, off; a.FarPtr(3, sel, off);
+        if (!sSel || !kSel) {
+            // 列舉：section=NULL 列段名、key=NULL 列 key 名，
+            // double-null 結尾（第二十輪 CTCONFIG/MPLAYER）
+            std::string sec = a.Str(0);
+            auto names = IniEnum(priv ? a.Str(5) : "WIN.INI",
+                                 sSel ? &sec : nullptr);
+            int cap = a.Word(4), pos = 0;
+            for (auto& nm : names) {
+                if (pos + (int)nm.size() + 2 > cap) break;
+                for (char ch : nm) g_mem.Write8(sel, (uint16_t)(off + pos++), ch);
+                g_mem.Write8(sel, (uint16_t)(off + pos++), 0);
+            }
+            if (sel && pos < cap) g_mem.Write8(sel, (uint16_t)(off + pos), 0);
+            Logf("[INI] enum %s [%s] -> %d names %d bytes\n",
+                 priv ? a.Str(5).c_str() : "WIN.INI",
+                 sSel ? sec.c_str() : "(sections)", (int)names.size(), pos);
+            return (uint16_t)pos;
+        }
         std::string value;
         IniGetString(priv ? a.Str(5) : "WIN.INI", a.Str(0), a.Str(1),
                      a.Str(2), value);
         Logf("[INI] %s [%s] %s = %s (def %s)\n",
              priv ? a.Str(5).c_str() : "WIN.INI", a.Str(0).c_str(),
              a.Str(1).c_str(), value.c_str(), a.Str(2).c_str());
-        uint16_t sel, off; a.FarPtr(3, sel, off);
         return WriteGuestStr(sel, off, value, a.Word(4));
     }
     if (name == "WriteProfileString" || name == "WritePrivateProfileString") {
@@ -16386,7 +16582,14 @@ static uint32_t DispatchApi(const Import& im) {
         if (!dc) return 0;
         uint16_t sel, off; a.FarPtr(1, sel, off);
         TEXTMETRICW tm{};
-        if (!GetTextMetricsW(dc, &tm)) return 0;
+        HFONT useF = nullptr, oldF = nullptr;
+        if (!DcHasGuestFont(dc)) {
+            useF = DefaultTcFont();
+            oldF = (HFONT)SelectObject(dc, useF);
+        }
+        BOOL tmOk = GetTextMetricsW(dc, &tm);
+        if (useF) { SelectObject(dc, oldF); DeleteObject(useF); }
+        if (!tmOk) return 0;
         // TEXTMETRIC16：8 個 short + 9 個 byte + 3 個 short = 31 bytes
         g_mem.Write16(sel, off, (uint16_t)tm.tmHeight);
         g_mem.Write16(sel, off + 2, (uint16_t)tm.tmAscent);
@@ -18092,7 +18295,7 @@ static uint32_t DispatchApi(const Import& im) {
         return ok;
     }
     if (name == "timeGetTime") return timeGetTime();
-    if (name == "waveOutGetNumDevs") return waveOutGetNumDevs();
+    if (name == "waveOutGetNumDevs") return std::max<UINT>(waveOutGetNumDevs(), 1);
     if (name == "waveOutOpen") {
         ApiArgs a({4, 2, 4, 4, 4, 4});
         uint16_t hSel, hOff; a.FarPtr(0, hSel, hOff);
@@ -18111,7 +18314,14 @@ static uint32_t DispatchApi(const Import& im) {
                                  CALLBACK_NULL);
         Logf("[MM] waveOutOpen ch=%u rate=%lu bits=%u -> %u\n",
              fmt.nChannels, fmt.nSamplesPerSec, fmt.wBitsPerSample, r);
-        if (r != MMSYSERR_NOERROR) return r;
+        if (r != MMSYSERR_NOERROR) {
+            // 虛擬播放裝置（第二十輪，無聲明標）
+            uint16_t guest = g_nextHandle++;
+            g_waveOuts[guest] = nullptr;
+            if (hSel) g_mem.Write16(hSel, hOff, guest);
+            Logf("[MM] waveOutOpen 虛擬裝置 guest=%04X\n", guest);
+            return MMSYSERR_NOERROR;
+        }
         uint16_t guest = g_nextHandle++;
         g_waveOuts[guest] = wave;
         if (hSel) g_mem.Write16(hSel, hOff, guest);
@@ -18123,6 +18333,16 @@ static uint32_t DispatchApi(const Import& im) {
         auto wit = g_waveOuts.find(a.Word(0));
         if (wit == g_waveOuts.end()) return MMSYSERR_INVALHANDLE;
         uint16_t sel, off; a.FarPtr(1, sel, off);
+        if (!wit->second) {  // 虛擬裝置：標記 prepared/done 後丟棄
+            if (sel) {
+                uint32_t fl = g_mem.Read32(sel, (uint16_t)(off + 16));
+                if (name == "waveOutPrepareHeader") fl |= WHDR_PREPARED;
+                if (name == "waveOutWrite") fl |= WHDR_DONE;
+                if (name == "waveOutUnprepareHeader") fl &= ~WHDR_PREPARED;
+                g_mem.Write32(sel, (uint16_t)(off + 16), fl);
+            }
+            return MMSYSERR_NOERROR;
+        }
         // WAVEHDR16: lpData(4) dwBufferLength(4) dwBytesRecorded(4)
         //            dwUser(4) dwFlags(4) dwLoops(4) lpNext(4) reserved(4)
         struct HostWaveHdr {
@@ -18177,6 +18397,10 @@ static uint32_t DispatchApi(const Import& im) {
         ApiArgs a({2});
         auto wit = g_waveOuts.find(a.Word(0));
         if (wit == g_waveOuts.end()) return MMSYSERR_INVALHANDLE;
+        if (!wit->second) {
+            if (name == "waveOutClose") g_waveOuts.erase(wit);
+            return MMSYSERR_NOERROR;
+        }
         if (name == "waveOutReset") return waveOutReset(wit->second);
         MMRESULT r = waveOutClose(wit->second);
         if (r == MMSYSERR_NOERROR) g_waveOuts.erase(wit);
@@ -18434,7 +18658,14 @@ static uint32_t DispatchApi(const Import& im) {
         ApiArgs a(isString ? std::vector<int>{2, 2, 4, 2, 2}
                            : std::vector<int>{2, 2, 2});
         auto it = g_menus.find(a.Word(0));
-        if (it == g_menus.end()) return 0xFFFFFFFF;
+        if (it == g_menus.end()) {
+            if (isString) {  // 失敗清 buffer 回 0（wcommand 誤入 exec 疑因）
+                uint16_t s2, o2; a.FarPtr(2, s2, o2);
+                if (s2 && a.Word(3) > 0) g_mem.Write8(s2, o2, 0);
+                return 0;
+            }
+            return 0xFFFFFFFF;
+        }
         uint16_t flags = a.Word(isString ? 4 : 2);
         const GuestMenuItem* item = nullptr;
         if (flags & MF_BYPOSITION) {
@@ -18443,7 +18674,16 @@ static uint32_t DispatchApi(const Import& im) {
         } else {
             item = FindMenuItemRec(a.Word(0), a.Word(1));
         }
-        if (!item) return 0xFFFFFFFF;
+        if (!item) {
+            if (isString) {
+                uint16_t s2, o2; a.FarPtr(2, s2, o2);
+                if (s2 && a.Word(3) > 0) g_mem.Write8(s2, o2, 0);
+                Logf("[MENU] GetMenuString menu=%04X id=%u not found\n",
+                     a.Word(0), a.Word(1));
+                return 0;
+            }
+            return 0xFFFFFFFF;
+        }
         if (name == "GetMenuItemID")
             return (item->flags & MF_POPUP) ? 0xFFFFFFFF : item->id;
         if (name == "GetMenuState") {
@@ -19561,7 +19801,23 @@ static int ApiParamBytes(const std::string& name) {
         {"CreateCursor", 18}, {"GetIconInfo", 6}, {"CreateCaret", 8}, {"DestroyCaret", 0}, 
         {"ShowCaret", 2}, {"HideCaret", 2}, {"SetCaretPos", 4}, {"GetCaretPos", 4}, 
         {"SetCaretBlinkTime", 2}, {"GetCaretBlinkTime", 0}, {"GetDoubleClickTime", 0}, {"SetDoubleClickTime", 2}, 
-        {"SwapMouseButton", 2}, {"GetSysColor", 2}, {"SetSysColors", 10}, {"GetFreeSystemResources", 2}, 
+        {"SwapMouseButton", 2}, {"GetSysColor", 2}, {"SetSysColors", 10}, {"GetFreeSystemResources", 2},
+        {"WNetGetCaps", 2}, {"WNetAddConnection", 12},
+        {"WNetCancelConnection", 6}, {"WNetGetConnection", 12},
+        {"WNetGetUser", 8}, {"WNetBrowseDialog", 10},
+        {"WNetDeviceMode", 2}, {"WNetOpenJob", 14},
+        {"WNetCloseJob", 10}, {"WNetAbortJob", 2},
+        {"WNetHoldJob", 2}, {"WNetReleaseJob", 2},
+        {"WNetCancelJob", 2}, {"WNetSetJobCopies", 4},
+        {"WNetWatchQueue", 14}, {"WNetUnwatchQueue", 4},
+        {"WNetLockQueueData", 12}, {"WNetUnlockQueueData", 4},
+        {"WNetWriteJob", 8}, {"WNetErrorText", 10},
+        {"WNetGetError", 8},
+        {"mixerGetNumDevs", 0}, {"mixerOpen", 20},
+        {"mixerClose", 2}, {"mixerGetDevCaps", 8},
+        {"mixerGetLineInfo", 12}, {"mixerGetLineControls", 12},
+        {"mixerGetControlDetails", 12},
+        {"mixerSetControlDetails", 12}, {"mixerMessage", 12}, 
         {"IsChild", 4}, {"GetLastActivePopup", 2}, {"AnyPopup", 0}, {"MessageBeep", 2}, 
         {"FlashWindow", 4}, {"GetWindowTask", 2}, {"LockWindowUpdate", 2}, {"RedrawWindow", 10}, 
         {"ValidateRect", 6}, {"GetUpdateRect", 8}, {"GetUpdateRgn", 6}, {"ScrollDC", 20}, 
@@ -21532,6 +21788,20 @@ int main(int argc, char** argv) {
     g_localHeapNext = (uint16_t)((g_ne.autoDataMinAlloc + 15) & ~15);
     if (g_ne.selfLoad)
         g_localHeapNext = (uint16_t)std::max<int>(g_localHeapNext, 0x2400);
+    // 第二十輪：DGROUP 佈局依 NE header（data|heap|stack），
+    // 第十九輪固定 SP=0xBFFE/heap 上限 0xA000 使 Leonardo
+    // （minAlloc 0xB590）首次 LocalAlloc 失敗、Chinese
+    // Solitaire GlobalReAlloc 截掉 stack return address
+    {
+        uint32_t heapEnd = (uint32_t)g_ne.autoDataMinAlloc + g_ne.heapSize;
+        uint32_t spCalc = heapEnd + g_ne.stackSize;
+        uint32_t ceil = heapEnd;
+        uint32_t room = spCalc > 0x800 ? spCalc - 0x800 : 0;
+        if (room > ceil) ceil = std::min<uint32_t>(room, 0xA000);
+        if (ceil < (uint32_t)g_localHeapNext + 0x400)
+            ceil = (uint32_t)g_localHeapNext + 0x400;
+        g_localHeapCeiling = std::min<uint32_t>(ceil, 0xF000);
+    }
     if (g_ne.entrySeg < 1 || g_ne.entrySeg > (int)g_ne.segSelectors.size()) {
         printf("entry segment 不合法\n");
         return 2;
@@ -21559,11 +21829,11 @@ int main(int argc, char** argv) {
         c.SS() = g_ne.segSelectors[g_ne.stackSeg - 1];
         if (g_ne.stackOff) c.SP() = g_ne.stackOff;
         else if (g_ne.stackSeg == g_ne.autoDataSeg) {
-            // DGROUP 64K 佈局：data|local heap（至 0xA000）|
-            // 主 stack（0xBFFE 往下）| 回呼 stack（0xFFFE 起
-            // 每深度 0x1000，CallGuestDS）。主/回呼同頂會
-            // 互踩 return address（第十九輪 NOTEPAD）
-            c.SP() = 0xBFFE;
+            // SP = minAlloc+heap+stack（真載入器佈局，第二十輪）
+            uint32_t spCalc = (uint32_t)g_ne.autoDataMinAlloc +
+                              g_ne.heapSize + g_ne.stackSize;
+            c.SP() = (spCalc >= 0x1000 && spCalc <= 0xFFFE)
+                         ? (uint16_t)spCalc : 0xBFFE;
         } else c.SP() = 0xBFFE;
     } else {
         // stack 在 auto data segment 尾端
