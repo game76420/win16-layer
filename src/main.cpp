@@ -62,8 +62,20 @@ struct GuestMem {
     // Alloc 保留 ceil(size/64K) 槽，sel+8i base=i*64K 共用
     // 同一 backing store（完整 size，不截 64K）。
     uint16_t Alloc(size_t size) {
-        uint16_t sel = nextSel;
         size_t slots = (std::max<size_t>(size, 16) + 0xFFFF) / 0x10000;
+        // 跳過已佔用 selector（第二十一輪 CTMIXER：GetDOSEnvironment
+        // 的 GlobalAlloc 拿到 exe seg2 的 1020，環境字串覆寫
+        // 資料段，CTCheckBox 註冊名變 PATH=...）
+        for (;;) {
+            bool free = true;
+            for (size_t i = 0; i < slots; ++i)
+                if (segs.count((uint16_t)(nextSel + 8 * i)) ||
+                    segs.count((uint16_t)(nextSel + 1 + 8 * i)))
+                    free = false;
+            if (free) break;
+            nextSel += 8;
+        }
+        uint16_t sel = nextSel;
         nextSel += (uint16_t)(8 * slots);
         auto backing = std::make_shared<std::vector<uint8_t>>(
             std::max<size_t>(size, 16), 0);
@@ -92,6 +104,7 @@ struct GuestMem {
     uint16_t Alias(uint16_t sel) {
         auto it = segs.find(sel);
         if (it == segs.end()) return 0;
+        while (segs.count(nextSel)) nextSel += 8;
         uint16_t alias = nextSel;
         nextSel += 8;
         segs[alias] = it->second;
@@ -1323,7 +1336,11 @@ static void CpuStep(Cpu& c) {
             case 0x00: c.halted = true; c.fault = "guest INT21 AH=00 結束"; return;
             case 0x19: c.SetR8(0, 2); return;                 // 目前磁碟 C:
             case 0x0E: c.SetR8(0, 26); return;                // 磁碟數
-            case 0x47: g_mem.Write8(c.DS(), c.SI(), 0); c.cf = false; return;  // cwd=""
+            case 0x47:  // getcwd：成功 AX 必須清 0（WRITE 以 AL 為
+                // 終止字元搜尋字串尾，未清 AL='C' 路徑正規化
+                // 失敗、文件建立回 0、WinMain 退出，第二十一輪）
+                g_mem.Write8(c.DS(), c.SI(), 0);
+                c.AX() = 0; c.cf = false; return;
             case 0x2A: { SYSTEMTIME st; GetLocalTime(&st);
                 c.CX() = st.wYear; c.SetR8(6, (uint8_t)st.wMonth);
                 c.SetR8(2, (uint8_t)st.wDay); c.SetR8(0, (uint8_t)st.wDayOfWeek); return; }
@@ -1435,35 +1452,74 @@ static void CpuStep(Cpu& c) {
                 c.cf = remove(path.c_str()) != 0;
                 if (c.cf) c.AX() = 2;
                 return; }
-            case 0x4E: case 0x4F: {  // find first/next：DTA 填單一結果
-                // 簡化：只支援確切檔名（無萬用字元）存在性檢查
-                if (ah == 0x4F) { c.cf = true; c.AX() = 18; return; }
-                std::string name = g_mem.ReadStr(c.DS(), c.DX());
-                std::string path = name;
-                FILE* f = fopen(path.c_str(), "rb");
-                if (!f && name.find(':') == std::string::npos) {
-                    path = g_dosBaseDir + name;
-                    f = fopen(path.c_str(), "rb");
-                }
-                if (!f) {
-                    size_t sl2 = name.find_last_of("\\/");
-                    if (sl2 != std::string::npos) {
-                        path = g_dosBaseDir + name.substr(sl2 + 1);
-                        f = fopen(path.c_str(), "rb");
+            case 0x4E: case 0x4F: {  // find first/next（萬用字元）
+                // 第二十一輪：CONTROL 以 *.CPL 列舉控制面板，
+                // 舊碼只支援確切檔名、AH=4F 永遠失敗
+                static std::vector<std::pair<std::string, uint32_t>> found;
+                static size_t foundIdx = 0;
+                if (ah == 0x4E) {
+                    found.clear(); foundIdx = 0;
+                    std::string name = g_mem.ReadStr(c.DS(), c.DX());
+                    std::string pat = name;
+                    for (auto& ch : pat) if (ch == '\\') ch = '/';
+                    std::string stripped = pat;
+                    if (stripped.size() > 2 && stripped[1] == ':')
+                        stripped = stripped.substr(2);
+                    while (!stripped.empty() && stripped[0] == '/')
+                        stripped = stripped.substr(1);
+                    std::vector<std::string> cands;
+                    cands.push_back(pat);
+                    if (!g_dosBaseDir.empty()) {
+                        cands.push_back(g_dosBaseDir + stripped);
+                        // 逐層往上（WINDOWS/SYSTEM/*.CPL 對映
+                        // exe 目錄祖先下的 WINDOWS/SYSTEM）
+                        std::string d = g_dosBaseDir;
+                        for (int up = 0; up < 4; ++up) {
+                            size_t s2 = d.find_last_of("/\\",
+                                                       d.size() - 2);
+                            if (s2 == std::string::npos) break;
+                            d = d.substr(0, s2 + 1);
+                            cands.push_back(d + stripped);
+                        }
+                        size_t sl = stripped.find_last_of('/');
+                        if (sl != std::string::npos)
+                            cands.push_back(g_dosBaseDir +
+                                            stripped.substr(sl + 1));
                     }
+                    for (auto& cand : cands) {
+                        WIN32_FIND_DATAW fd{};
+                        HANDLE h = FindFirstFileW(ToWide(cand).c_str(),
+                                                  &fd);
+                        if (h == INVALID_HANDLE_VALUE) continue;
+                        do {
+                            if (fd.dwFileAttributes &
+                                FILE_ATTRIBUTE_DIRECTORY)
+                                continue;
+                            std::string fn;
+                            for (wchar_t wc : std::wstring(fd.cFileName))
+                                fn.push_back(wc < 128 ? (char)wc : '?');
+                            found.push_back(
+                                {fn, fd.nFileSizeLow});
+                        } while (FindNextFileW(h, &fd));
+                        FindClose(h);
+                        if (!found.empty()) break;
+                    }
+                    std::sort(found.begin(), found.end());
+                    found.erase(std::unique(found.begin(), found.end()),
+                                found.end());
+                    Logf("[DOS] INT21 find %s -> %d 筆\n", name.c_str(),
+                         (int)found.size());
                 }
-                if (!f) { c.cf = true; c.AX() = 2; return; }
-                fseek(f, 0, SEEK_END);
-                long sz = ftell(f); fclose(f);
+                if (foundIdx >= found.size()) {
+                    c.cf = true; c.AX() = 18; return;
+                }
+                auto [base, sz] = found[foundIdx++];
                 uint16_t dtaSel = g_dtaSel, dtaOff = g_dtaOff;
                 if (!dtaSel) { dtaSel = 0x0AB0; dtaOff = 0x80; }
                 g_mem.Write8(dtaSel, (uint16_t)(dtaOff + 21), 0x20);
                 g_mem.Write16(dtaSel, (uint16_t)(dtaOff + 22), 0);
                 g_mem.Write16(dtaSel, (uint16_t)(dtaOff + 24), 0x5821);
-                g_mem.Write32(dtaSel, (uint16_t)(dtaOff + 26), (uint32_t)sz);
-                size_t sl = name.find_last_of("\\/");
-                std::string base = sl == std::string::npos
-                    ? name : name.substr(sl + 1);
+                g_mem.Write32(dtaSel, (uint16_t)(dtaOff + 26), sz);
                 for (size_t i = 0; i < base.size() && i < 12; ++i)
                     g_mem.Write8(dtaSel, (uint16_t)(dtaOff + 30 + i),
                                  (uint8_t)toupper((unsigned char)base[i]));
@@ -2026,6 +2082,7 @@ static NeModule g_ne;  // 主程式模組
 static std::map<uint16_t, std::string> g_shrinkerModHandles;
 static uint16_t SystemModuleHandle(const std::string& raw);  // 前向宣告
 static std::vector<std::unique_ptr<NeModule>> g_dlls;  // guest DLL
+static std::map<uint16_t, uint32_t> g_segInitLen;  // sel -> 初始化資料長度
 // thunk offset -> (模組鍵, import index)；模組鍵 -1=主程式，其餘為 g_dlls 索引
 static std::map<uint16_t, std::pair<int, int>> g_thunkMap;
 static uint16_t g_nextThunkOff = 0;
@@ -2194,7 +2251,8 @@ static void ParseResources(NeModule& mod, const std::vector<uint8_t>& d,
 }
 
 static const NeResource* FindResIn(const NeModule& mod, int type, int id,
-                                   const std::string& name = "") {
+                                   const std::string& name = "",
+                                   bool fallback = true) {
     for (auto& r : mod.resources) {
         if (!name.empty()) {
             // 資源名稱不分大小寫（WinFracMenu vs WINFRACMENU）
@@ -2207,6 +2265,17 @@ static const NeResource* FindResIn(const NeModule& mod, int type, int id,
                 return &r;
         } else if (r.type == type && r.id == id) {
             return &r;
+        }
+    }
+    // owner 判定錯誤或資源在 guest DLL 時 fallback 搜尋全部模組
+    // （第二十一輪 CONTROL CPL 圖示；主模組優先避免 id 碰撞）
+    if (fallback) {
+        if (&mod != &g_ne) {
+            if (auto* r = FindResIn(g_ne, type, id, name, false)) return r;
+        }
+        for (auto& dll : g_dlls) {
+            if (dll.get() == &mod) continue;
+            if (auto* r = FindResIn(*dll, type, id, name, false)) return r;
         }
     }
     return nullptr;
@@ -2355,6 +2424,7 @@ static bool LoadModuleInto(NeModule& mod, const std::string& path,
         // 為壓縮資料，由 guest loader 解壓（BootApp/LoadAppSeg）
         bool skipLoad = mod.selfLoad && i > 0;
         uint16_t sel = g_mem.Alloc(skipLoad ? 16 : alloc);
+        g_segInitLen[sel] = std::max<uint32_t>(s.len, s.minAlloc);
         mod.segSelectors.push_back(sel);
         mod.segFlags.push_back(s.flags);
         size_t copyLen = std::min<size_t>(s.len, d.size() - std::min<size_t>(s.fileOff, d.size()));
@@ -2998,6 +3068,18 @@ static uint32_t CallGuestDS(uint16_t sel, uint16_t off,
     int tracePos = 0;
     while (!c.halted && c.CS() != SEL_SENTINEL) {
         trace[tracePos++ & 15] = ((uint32_t)c.CS() << 16) | c.ip;
+        // lcall 0000:0000（MFC 物件 vtable 未建，CTCD INITDIALOG，
+        // 第二十一輪）：當 no-op 回傳 0，不停機
+        if (c.CS() == 0 && c.ip == 0) {
+            uint16_t rip = c.Pop16();
+            uint16_t rcs = c.Pop16();
+            if (!g_mem.Valid(rcs) && rcs != SEL_SENTINEL) break;
+            c.CS() = rcs; c.ip = rip;
+            c.AX() = 0; c.DX() = 0;
+            Logf("[CALLBACK] lcall 0000:0000 略過 -> %04X:%04X\n",
+                 rcs, rip);
+            continue;
+        }
         if (c.CS() != SEL_THUNK && !g_mem.Valid(c.CS())) {
             Logf("[CALLBACK] 跳到無效 segment %04X:%04X entry=%04X:%04X "
                  "SS:SP=%04X:%04X BP=%04X\n",
@@ -3165,7 +3247,13 @@ static uint32_t SendWmCreate(uint16_t procSel, uint16_t procOff,
         }
         RECT rc{}; GetClientRect(host, &rc);
         int cw = rc.right - rc.left, ch = rc.bottom - rc.top;
-        if (cw > 0 && ch > 0) {
+        // 不可見頂層視窗不補送初始 WM_SIZE：真 Windows 在
+        // ShowWindow 後才送，太早送 guest 全域未初始化
+        // （SOL 牌堆指標為 0，layout 覆寫 return address
+        // 跳 1036:2D94，第二十一輪）。首次 ShowWindow
+        // 已有補送 WM_SIZE。
+        if (cw > 0 && ch > 0 &&
+            (parentGuest || (style & WS_VISIBLE))) {
             CallGuest(procSel, procOff,
                       {guest, WM_MOVE, 0, 0, 0});
             CallGuest(procSel, procOff,
@@ -3304,6 +3392,53 @@ static uint16_t GuestGdiObj(HGDIOBJ obj, bool stock = false) {
 static HGDIOBJ HostGdiObj(uint16_t g) {
     auto it = g_gdiObjs.find(g);
     return it == g_gdiObjs.end() ? nullptr : it->second;
+}
+// CreateBitmap 非單色：改 DIB section（第二十一輪 PBRUSH 根因：
+// 8bpp DDB 選不進 32bpp 宿主 mem DC，SelectObject 回 0，guest
+// 誤判記憶體不足。Win3.1 顯示為 8bpp 時 DDB 格式相符無此問題；
+// DIB section 可選入任意 mem DC，BitBlt/GetDIBits 語意保留）
+static HBITMAP CreateGuestBitmap(int w, int h, int planes, int bpp,
+                                 const void* bits) {
+    if (w <= 0 || h <= 0) return nullptr;
+    if (planes * bpp == 1)
+        return CreateBitmap(w, h, planes, bpp, bits);
+    int dibBpp = planes * bpp;
+    if (dibBpp != 4 && dibBpp != 8 && dibBpp != 16 && dibBpp != 24 &&
+        dibBpp != 32)
+        dibBpp = 32;
+    int colors = dibBpp <= 8 ? (1 << dibBpp) : 0;
+    std::vector<uint8_t> info(sizeof(BITMAPINFOHEADER) +
+                              colors * sizeof(RGBQUAD), 0);
+    auto* bih = (BITMAPINFOHEADER*)info.data();
+    bih->biSize = sizeof(BITMAPINFOHEADER);
+    bih->biWidth = w;
+    bih->biHeight = h;
+    bih->biPlanes = 1;
+    bih->biBitCount = (WORD)dibBpp;
+    bih->biCompression = BI_RGB;
+    auto* pal = (RGBQUAD*)(info.data() + sizeof(BITMAPINFOHEADER));
+    for (int i = 0; i < colors; ++i) {
+        // 預設調色盤：灰階（guest 通常以 palette/BitBlt 覆寫）
+        BYTE v = colors > 1 ? (BYTE)(i * 255 / (colors - 1)) : 0;
+        pal[i] = {v, v, v, 0};
+    }
+    void* dibBits = nullptr;
+    HDC screen = GetDC(nullptr);
+    HBITMAP bmp = CreateDIBSection(screen, (BITMAPINFO*)info.data(),
+                                   DIB_RGB_COLORS, &dibBits, nullptr, 0);
+    ReleaseDC(nullptr, screen);
+    if (!bmp) return CreateBitmap(w, h, planes, bpp, bits);
+    if (bits && dibBits) {
+        size_t rowBytes = ((size_t)w * dibBpp + 31) / 32 * 4;
+        size_t srcRow = ((size_t)w * planes * bpp + 15) / 16 * 2;
+        for (int y = 0; y < h; ++y) {
+            const uint8_t* src = (const uint8_t*)bits + (size_t)y * srcRow;
+            uint8_t* dst = (uint8_t*)dibBits +
+                           (size_t)(h - 1 - y) * rowBytes;
+            memcpy(dst, src, std::min(rowBytes, srcRow));
+        }
+    }
+    return bmp;
 }
 // 每個 DC 目前選入的 guest 物件（依 GetObjectType 分類）
 static std::map<HDC, std::map<DWORD, uint16_t>> g_selectedGdi;
@@ -5160,11 +5295,22 @@ static std::string OrdinalName(const std::string& modIn, int ord) {
         {"USER", 466, "DrawFocusRect"}, {"USER", 471, "lstrcmpi"}, {"USER", 472, "AnsiNext"}, 
         {"USER", 473, "AnsiPrev"}, {"USER", 475, "SetScrollInfo"}, {"USER", 476, "GetScrollInfo"}, 
         {"USER", 479, "MenuItemFromPoint"}, {"USER", 482, "EnableScrollBar"}, {"USER", 483, "SystemParametersInfo"}, 
-        {"CTL3D", 1, "Ctl3dGetVer"}, {"CTL3D", 2, "Ctl3dRegister"},
-        {"CTL3D", 3, "Ctl3dAutoSubclass"}, {"CTL3D", 4, "Ctl3dUnregister"},
-        {"CTL3D", 5, "Ctl3dSubclassDlg"}, {"CTL3D", 6, "Ctl3dSubclassCtl"},
-        {"CTL3D", 7, "Ctl3dCtlColor"}, {"CTL3D", 12, "Ctl3dSubclassDlgEx"},
-        {"CTL3D", 16, "Ctl3dCtlColorEx"},
+        // CTL3D.DLL（Win3.1 版）匯出表靜態查證（第二十一輪更正：
+        // 舊表為另一版對照，12/16 參數清理量錯誤會踩 stack）
+        {"CTL3D", 1, "Ctl3dGetVer"}, {"CTL3D", 2, "Ctl3dSubclassDlg"},
+        {"CTL3D", 3, "Ctl3dSubclassCtl"}, {"CTL3D", 4, "Ctl3dCtlColor"},
+        {"CTL3D", 5, "Ctl3dEnabled"}, {"CTL3D", 6, "Ctl3dColorChange"},
+        {"CTL3D", 12, "Ctl3dRegister"}, {"CTL3D", 13, "Ctl3dUnregister"},
+        {"CTL3D", 16, "Ctl3dAutoSubclass"}, {"CTL3D", 18, "Ctl3dCtlColorEx"},
+        {"CTL3D", 21, "Ctl3dSubclassDlgEx"}, {"CTL3D", 22, "Ctl3dWinIniChange"},
+        {"CTL3D", 25, "Ctl3dSubclassCtlEx"}, {"CTL3D", 27, "Ctl3dAutoSubclassEx"},
+        {"KERNEL", 12, "LocalFlags"}, {"KERNEL", 111, "GlobalWire"},
+        {"KERNEL", 112, "GlobalUnwire"}, {"KERNEL", 121, "LocalShrink"},
+        {"KERNEL", 138, "GetHeapSpaces"}, {"KERNEL", 161, "LocalCountFree"},
+        {"KERNEL", 162, "LocalHeapSize"}, {"KERNEL", 310, "LocalHandleDelta"},
+        {"KERNEL", 320, "IsTask"}, {"KERNEL", 354, "GetAppCompatFlags"},
+        {"GDI", 488, "GetFontAssocStatus"}, {"USER", 257, "GetNextDriver"},
+        {"SHELL", 102, "RegisterShellHook"}, {"WINNLS", 22, "ImpQueryIME"},
         {"USER", 499, "WNetErrorText"}, {"USER", 501, "WNetOpenJob"},
         {"USER", 502, "WNetCloseJob"}, {"USER", 503, "WNetAbortJob"},
         {"USER", 504, "WNetHoldJob"}, {"USER", 505, "WNetReleaseJob"},
@@ -5341,6 +5487,22 @@ static HWND CreateGuestControl(const std::wstring& cls,
                                int id) {
     std::wstring hostCls = HostControlClass(cls);
     std::wstring upperCls = UpperWide(cls);
+    // guest 自訂 class（第二十一輪根因 1）：dialog template 的
+    // sbutton/CTSlider/shadowframe 等 class 由 guest RegisterClass
+    // 註冊，宿主 class 名是 Win16G_<原名>；舊碼直接用原名建立
+    // 必失敗（SOUNDREC 14/15、CTMIXER 38 項全滅）。大小寫不敏感
+    // 查 g_classes（template sbutton vs 註冊 SButton）。
+    GuestClass* guestCls = nullptr;
+    for (auto& kv : g_classes)
+        if (UpperWide(kv.first) == upperCls && kv.second.wndProcSel) {
+            guestCls = &kv.second;
+            break;
+        }
+    bool isGuestCls = guestCls && !IsControlClass(cls);
+    if (isGuestCls) {
+        EnsureHostClass(guestCls->name);
+        hostCls = HostClassName(guestCls->name);
+    }
     bool isGroupBox = hostCls == L"BUTTON" &&
                       (style & 0x0F) == BS_GROUPBOX;
     // BWCC 面板（第十八輪 Kloks）：BorShade/BorPanel 與面板型
@@ -5406,7 +5568,15 @@ static HWND CreateGuestControl(const std::wstring& cls,
         SendMessageW(hwnd, WM_SETFONT, (WPARAM)DefaultGuiFont(), TRUE);
         g_controlId[hwnd] = id;
         g_controlParent[hwnd] = parent;
-        GuestHwnd(hwnd);
+        uint16_t guestH = GuestHwnd(hwnd);
+        if (isGuestCls) {
+            g_windowClass[hwnd] = guestCls;
+            SendWmCreate(guestCls->wndProcSel, guestCls->wndProcOff,
+                         guestH, style, x, y, w, h,
+                         parent ? GuestHwnd(parent) : 0,
+                         (uint16_t)id, 0, guestCls->name, title, hwnd);
+            InvalidateRect(hwnd, nullptr, TRUE);
+        }
         if (style & WS_VISIBLE) ShowWindow(hwnd, SW_SHOW);
         // BS_GROUPBOX/SS frame 降至 z-order 底層，避免蓋兄弟
         // 控制項（Hangman group box、HEARTS 玩家名文字）
@@ -5794,6 +5964,8 @@ static uint32_t GuestSendMessage(HWND hwnd, uint16_t msg, uint16_t wp,
                               (uint16_t)(lp & 0xFFFF)});
         }
     }
+    if (msg >= 0x400 && msg < 0x500)
+        Logf("[CTL] send msg=%04X wp=%04X lp=%08X\n", msg, wp, lp);
     // Win16 控制項訊息（WM_USER 基準）轉 Win32 值
     if (msg >= 0x400 && msg < 0x500) {
         wchar_t clsName[64] = {};
@@ -5830,6 +6002,22 @@ static uint32_t GuestSendMessage(HWND hwnd, uint16_t msg, uint16_t wp,
         }
         case LB_ADDSTRING: case LB_INSERTSTRING:
         case CB_ADDSTRING: case CB_INSERTSTRING: {
+            // owner-draw 且無 HASSTRINGS：lParam 是 itemData
+            // DWORD 原值（第二十一輪），不可當字串指標
+            LONG_PTR st = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            bool ownerData =
+                ((msg == LB_ADDSTRING || msg == LB_INSERTSTRING) &&
+                 (st & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE)) &&
+                 !(st & LBS_HASSTRINGS)) ||
+                ((msg == CB_ADDSTRING || msg == CB_INSERTSTRING) &&
+                 (st & (CBS_OWNERDRAWFIXED | CBS_OWNERDRAWVARIABLE)) &&
+                 !(st & CBS_HASSTRINGS));
+            if (ownerData) {
+                uint32_t r = (uint32_t)SendMessageW(hwnd, msg, wp,
+                                                    (LPARAM)lp);
+                InvalidateRect(hwnd, nullptr, TRUE);
+                return r;
+            }
             std::wstring t = lpSel ? ToWide(g_mem.ReadStr(lpSel, lpOff)) : L"";
             uint32_t r = (uint32_t)SendMessageW(hwnd, msg, wp,
                                                 (LPARAM)t.c_str());
@@ -6311,6 +6499,17 @@ static NeModule* ModuleByHandle(uint16_t h) {
     if (h == 0 || h == FAKE_HINSTANCE_FWD || h == g_ne.handle) return &g_ne;
     for (auto& dll : g_dlls)
         if (dll->handle == h) return dll.get();
+    // guest DLL 的 hInstance 常為 DGROUP selector（LibEntry DI），
+    // LoadIcon/LoadString 等以此傳入（第二十一輪 CONTROL CPL
+    // 圖示全 NULL 根因）：比對 DataSel 與全部 segment selector
+    if (h == g_ne.DataSel()) return &g_ne;
+    for (auto& dll : g_dlls) {
+        if (dll->DataSel() == h) return dll.get();
+        for (uint16_t sel : dll->segSelectors)
+            if (sel == h) return dll.get();
+    }
+    for (uint16_t sel : g_ne.segSelectors)
+        if (sel == h) return &g_ne;
     return nullptr;
 }
 // GetProcAddress 系統模組：建立 thunk import，回傳 far ptr
@@ -6612,7 +6811,14 @@ static uint16_t g_clipOwner = 0;
 // LOGFONT16（50 bytes）-> LOGFONTW
 // 常見西文字型在 Wine 無 CJK 字形會變豆腐框（Win11 有 font linking 沒事）；
 // 對映到微軟正黑體 UI 保留高度/粗細/斜體，繁中顯示正確
-static std::wstring MapFontFace(const std::wstring& face) {
+static std::wstring MapFontFace(const std::wstring& face,
+                                int charSet = -1) {
+    // CJK charset（136 Big5/134 GB/128 SJIS/129 Hangul）：西文字型
+    // 名在 Wine 無 CJK 字形，字寬異常（PACKAGER 標籤直條，
+    // 第二十一輪）-> 正黑體
+    if (charSet == 136 || charSet == 134 || charSet == 128 ||
+        charSet == 129)
+        return L"Microsoft JhengHei UI";
     // 第十五輪：西文字型不再全換正黑體（字寬變大，PC Mag
     // Checkers 右面板文字裁切）。Arial/Times/Courier New 保留
     // 原名（Win11 有字、Wine 有 Liberation 度量相容替代）；
@@ -6657,8 +6863,18 @@ static void LogFont16ToWide(uint16_t sel, uint16_t off, LOGFONTW& lf) {
         if (!ch) break;
         face.push_back((char)ch);
     }
-    std::wstring wface = MapFontFace(ToWide(face));
+    std::wstring wface = MapFontFace(ToWide(face), lf.lfCharSet);
     wcsncpy(lf.lfFaceName, wface.c_str(), LF_FACESIZE - 1);
+    // Win3.1 繁中版 MS Sans Serif 實際含 Big5 字形；charset=0
+    // 時 Wine 選無 CJK 的替代字型變直條（PACKAGER，第二十一
+    // 輪）-> 標 136 讓字型匹配走 CJK（Win11 font linking 同效）
+    if (lf.lfCharSet == 0 &&
+        (_stricmp(face.c_str(), "MS Sans Serif") == 0 ||
+         _stricmp(face.c_str(), "Helv") == 0 ||
+         _stricmp(face.c_str(), "Small Fonts") == 0))
+        lf.lfCharSet = 136;
+    Logf("[GDI] CreateFont face=%s charset=%u h=%ld -> %ls\n",
+         face.c_str(), lf.lfCharSet, lf.lfHeight, wface.c_str());
 }
 static void WideToLogFont16(const LOGFONTW& lf, uint16_t sel, uint16_t off) {
     g_mem.Write16(sel, off, (uint16_t)lf.lfHeight);
@@ -7297,11 +7513,18 @@ static bool DispatchApi7(const std::string& name, const Import& im,
                 setCarry(false);
                 break;
             }
-            case 0x45: case 0x46: {  // dup handle（Leonardo swap，第二十輪）
+            case 0x45: case 0x46: {  // dup handle（Leonardo swap）
+                // Dos3Call 開檔在 g_files、INT21 在 g_dosFiles，
+                // dup 兩邊都查（第二十一輪診斷 C）
+                FILE* f = nullptr;
                 auto fit = g_dosFiles.find(c.BX());
-                if (fit == g_dosFiles.end()) { c.cf = true; c.AX() = 6; break; }
+                if (fit != g_dosFiles.end()) f = fit->second;
+                auto git = g_files.find(c.BX());
+                if (!f && git != g_files.end()) f = git->second;
+                if (!f) { c.cf = true; c.AX() = 6; break; }
                 int h = ah == 0x46 ? c.CX() : g_dosNextHandle++;
-                g_dosFiles[h] = fit->second;
+                g_dosFiles[h] = f;
+                g_files[(uint16_t)h] = f;
                 c.AX() = (uint16_t)h; c.cf = false; break; }
             case 0x41: {  // 刪除 DS:DX
                 std::string name = g_mem.ReadStr(c.DS(), c.DX());
@@ -8936,6 +9159,13 @@ static bool DispatchApi7GdiMm(const std::string& name, const Import& im,
             uint16_t sel, off; a.FarPtr(1, sel, off);
             RECT rc = ReadGuestRect(sel, off);
             out = dc ? RectVisible(dc, &rc) : 0;
+            RECT clip{}; POINT org{};
+            if (dc) { GetClipBox(dc, &clip); GetViewportOrgEx(dc, &org); }
+            Logf("[GDI] RectVisible dc=%04X rc=%ld,%ld-%ld,%ld -> %u "
+                 "clip=%ld,%ld-%ld,%ld org=%ld,%ld\n",
+                 a.Word(0), rc.left, rc.top, rc.right, rc.bottom,
+                 (unsigned)out, clip.left, clip.top, clip.right,
+                 clip.bottom, org.x, org.y);
         }
         return true;
     }
@@ -9237,34 +9467,79 @@ static bool DispatchApi7GdiMm(const std::string& name, const Import& im,
     if (name == "waveOutGetDevCaps" || name == "waveInGetDevCaps" ||
         name == "midiOutGetDevCaps" || name == "midiInGetDevCaps" ||
         name == "auxGetDevCaps" || name == "joyGetDevCaps") {
+        // 合成 ANSI Win16 caps（第二十一輪）：舊碼複製宿主
+        // WAVEOUTCAPSW 原始位元組，szPname UTF-16LE 使 guest
+        // 名稱比對必失敗（SOUNDOLE/CTWAVE 誤判無 Sound
+        // Blaster）。虛擬裝置無聲明標，名稱用 Sound Blaster 16
+        // 讓 SB 專用程式能進主畫面。
         ApiArgs a({2, 4, 2});
         uint16_t sel, off; a.FarPtr(1, sel, off);
-        // 各裝置 caps 結構大小不一，統一以 64 bytes 緩衝取宿主結果前段
-        std::vector<uint8_t> buf(128, 0);
-        MMRESULT r = MMSYSERR_NODRIVER;
-        UINT id = a.Word(0);
-        if (name == "waveOutGetDevCaps")
-            r = waveOutGetDevCapsW(id, (WAVEOUTCAPSW*)buf.data(),
-                                   sizeof(WAVEOUTCAPSW));
-        else if (name == "waveInGetDevCaps")
-            r = waveInGetDevCapsW(id, (WAVEINCAPSW*)buf.data(),
-                                  sizeof(WAVEINCAPSW));
-        else if (name == "midiOutGetDevCaps")
-            r = midiOutGetDevCapsW(id, (MIDIOUTCAPSW*)buf.data(),
-                                   sizeof(MIDIOUTCAPSW));
-        else if (name == "midiInGetDevCaps")
-            r = midiInGetDevCapsW(id, (MIDIINCAPSW*)buf.data(),
-                                  sizeof(MIDIINCAPSW));
-        else if (name == "auxGetDevCaps")
-            r = auxGetDevCapsW(id, (AUXCAPSW*)buf.data(), sizeof(AUXCAPSW));
-        else
-            r = joyGetDevCapsW(id, (JOYCAPSW*)buf.data(), sizeof(JOYCAPSW));
-        if (r == MMSYSERR_NOERROR && sel) {
-            int n = std::min<int>(a.Word(2), 64);
+        std::vector<uint8_t> buf(64, 0);
+        auto w16 = [&](int o, uint16_t v) {
+            buf[o] = v & 0xFF; buf[o + 1] = v >> 8;
+        };
+        auto w32 = [&](int o, uint32_t v) {
+            for (int i = 0; i < 4; ++i) buf[o + i] = (v >> (8 * i)) & 0xFF;
+        };
+        auto pname = [&](int o, const char* t) {
+            for (int i = 0; t[i] && i < 31; ++i) buf[o + i] = t[i];
+        };
+        int structSize = 48;
+        if (name == "joyGetDevCaps") {
+            MMRESULT r = joyGetDevCapsW(a.Word(0), (JOYCAPSW*)buf.data(),
+                                        sizeof(JOYCAPSW));
+            if (r == MMSYSERR_NOERROR && sel) {
+                int n = std::min<int>(a.Word(2), 64);
+                for (int i = 0; i < n; ++i)
+                    g_mem.Write8(sel, (uint16_t)(off + i), buf[i]);
+            }
+            out = r;
+            return true;
+        }
+        // Win16 caps 佈局：wMid(2) wPid(2) vDriverVersion(4)
+        // szPname[32]@8，之後各結構欄位（第二十一輪修正：
+        // 舊版 pname@6 使 guest 比對必失敗）
+        w16(0, 0x0201);  // MM_CREATIVE
+        w16(2, 0x0004);  // wPid SB16 wave
+        w32(4, 0x00010000);  // vDriverVersion 1.0
+        if (name == "waveOutGetDevCaps") {
+            pname(8, "Sound Blaster 16");
+            w32(40, 0xFFFFFFFF);  // dwFormats 全格式
+            w16(44, 2);           // wChannels
+            w32(46, 0x0000002F);  // dwSupport 基本旗標
+            structSize = 50;
+        } else if (name == "waveInGetDevCaps") {
+            pname(8, "Sound Blaster 16");
+            w32(40, 0xFFFFFFFF);
+            w16(44, 2);
+            structSize = 46;
+        } else if (name == "midiOutGetDevCaps") {
+            pname(8, "Sound Blaster 16 MIDI");
+            w16(40, 6);      // wTechnology MOD_MIDIPORT
+            w16(42, 16);     // wVoices
+            w16(44, 16);     // wNotes
+            w16(46, 0xFFFF); // wChannelMask
+            w32(48, 0);
+            structSize = 52;
+        } else if (name == "midiInGetDevCaps") {
+            pname(8, "Sound Blaster 16 MIDI");
+            w32(40, 0);
+            structSize = 44;
+        } else {  // aux
+            pname(8, "Sound Blaster 16 Aux");
+            w16(40, 1);  // wTechnology AUXCAPS_CDAUDIO
+            w32(42, 3);  // dwSupport volume+LR
+            structSize = 46;
+        }
+        if (sel) {
+            int n = std::min<int>(a.Word(2) ? a.Word(2) : structSize,
+                                  structSize);
             for (int i = 0; i < n; ++i)
                 g_mem.Write8(sel, (uint16_t)(off + i), buf[i]);
         }
-        out = r;
+        Logf("[MM] %s 合成 caps dev=%u cb=%u（虛擬 Sound Blaster 16，無聲）\n",
+             name.c_str(), a.Word(0), a.Word(2));
+        out = MMSYSERR_NOERROR;
         return true;
     }
     if (name == "waveInOpen") {
@@ -9491,7 +9766,7 @@ static bool DispatchApi7GdiMm(const std::string& name, const Import& im,
         return true;
     }
     if (name == "midiOutGetNumDevs") { out = std::max<UINT>(midiOutGetNumDevs(), 1); return true; }
-    if (name == "midiInGetNumDevs") { out = midiInGetNumDevs(); return true; }
+    if (name == "midiInGetNumDevs") { out = std::max<UINT>(midiInGetNumDevs(), 1); return true; }
     if (name == "auxGetNumDevs") { out = std::max<UINT>(auxGetNumDevs(), 1); return true; }
     // 虛擬 mixer 裝置子集（第二十輪 CTMIXER；無聲明標）
     if (name.rfind("mixer", 0) == 0) {
@@ -9658,10 +9933,61 @@ static bool DispatchApi7GdiMm(const std::string& name, const Import& im,
     }
     if (name == "mciSendCommand") {
         ApiArgs a({2, 2, 4, 4});
-        // dwParam 為 guest 結構指標：常見命令轉宿主（參數結構近似，部分）
+        uint16_t devId = a.Word(0), msg = a.Word(1);
+        DWORD flags = a.Dword(2);
+        uint16_t pSel, pOff; a.FarPtr(3, pSel, pOff);
         Logf("[MCI] mciSendCommand id=%u msg=%u flags=%08X\n",
-             a.Word(0), a.Word(1), a.Dword(2));
-        out = mciSendCommandW(a.Word(0), a.Word(1), a.Dword(2), 0);
+             devId, msg, flags);
+        static std::set<uint16_t> virtualDevs;
+        static uint16_t nextVirtual = 0x4D01;
+        if (virtualDevs.count(devId)) {
+            if (msg == MCI_CLOSE) virtualDevs.erase(devId);
+            out = 0;  // 虛擬 MCI 裝置（無聲明標）
+            return true;
+        }
+        if (msg == MCI_OPEN && pSel) {
+            // MCI_OPEN_PARMS16: dwCallback(4) wDeviceID(2)
+            // wReserved0(2) lpstrDeviceType(4) lpstrElementName(4)
+            // lpstrAlias(4)。舊碼 dwParam 傳 0 宿主必失敗
+            // （MPLAYER 探測 WaveAudio/Sequencer/CDAudio 全敗
+            // 跳未安裝框，第二十一輪）
+            auto readFarStr = [&](int o) {
+                uint16_t s2 = g_mem.Read16(pSel, (uint16_t)(pOff + o + 2));
+                uint16_t o2 = g_mem.Read16(pSel, (uint16_t)(pOff + o));
+                return s2 ? g_mem.ReadStr(s2, o2) : std::string();
+            };
+            std::string devType = readFarStr(8);
+            std::string elem = readFarStr(12);
+            std::string alias = readFarStr(16);
+            Logf("[MCI] OPEN type=%s elem=%s alias=%s\n",
+                 devType.c_str(), elem.c_str(), alias.c_str());
+            MCI_OPEN_PARMSW op{};
+            std::wstring wtype = ToWide(devType), welem = ToWide(elem),
+                         walias = ToWide(alias);
+            if (flags & MCI_OPEN_TYPE) op.lpstrDeviceType = wtype.c_str();
+            if (flags & MCI_OPEN_ELEMENT) op.lpstrElementName = welem.c_str();
+            if (flags & MCI_OPEN_ALIAS) op.lpstrAlias = walias.c_str();
+            DWORD hostFlags = flags & (MCI_OPEN_TYPE | MCI_OPEN_ELEMENT |
+                                       MCI_OPEN_ALIAS | MCI_OPEN_SHAREABLE);
+            MMRESULT r = mciSendCommandW(0, MCI_OPEN, hostFlags,
+                                         (DWORD_PTR)&op);
+            if (r == 0) {
+                g_mem.Write16(pSel, (uint16_t)(pOff + 4),
+                              (uint16_t)op.wDeviceID);
+                out = 0;
+                return true;
+            }
+            // 宿主無裝置：虛擬裝置接受（WaveAudio/Sequencer/
+            // CDAudio 等探測不跳框；實際播放無聲明標）
+            uint16_t vid = nextVirtual++;
+            virtualDevs.insert(vid);
+            g_mem.Write16(pSel, (uint16_t)(pOff + 4), vid);
+            Logf("[MCI] OPEN 虛擬裝置 id=%04X type=%s（無聲）\n",
+                 vid, devType.c_str());
+            out = 0;
+            return true;
+        }
+        out = mciSendCommandW(devId, msg, flags, 0);
         return true;
     }
     if (name == "mciGetDeviceID") {
@@ -9983,14 +10309,29 @@ static bool DispatchApi7GdiMm(const std::string& name, const Import& im,
         DWORD size = (DWORD)buf.size();
         LONG r = RegQueryValueExA(root, a.Str(1).c_str(), nullptr, &type,
                                   (LPBYTE)buf.data(), &size);
+        if (r != ERROR_SUCCESS && !a.Str(1).empty()) {
+            // 鍵存在但無預設值（Wine cplfile 等）：回鍵名當
+            // 說明，REGEDIT 不再誤判資料庫損壞（第二十一輪）
+            HKEY sk = nullptr;
+            if (RegOpenKeyExA(root, a.Str(1).c_str(), 0,
+                              KEY_QUERY_VALUE, &sk) == ERROR_SUCCESS) {
+                RegCloseKey(sk);
+                std::string nm = a.Str(1);
+                size = (DWORD)nm.size() + 1;
+                if (size <= buf.size()) {
+                    memcpy(buf.data(), nm.c_str(), size);
+                    r = ERROR_SUCCESS;
+                }
+            }
+        }
         if (r == ERROR_SUCCESS && vSel && cb) {
             int n = std::min<int>((int)size, (int)cb);
             for (int i = 0; i < n; ++i)
                 g_mem.Write8(vSel, (uint16_t)(vOff + i), (uint8_t)buf[i]);
         }
         if (cSel) g_mem.Write32(cSel, cOff, size);
-        Logf("[REG] RegQueryValue sub=%s cb=%lu -> %ld size=%lu\n",
-             a.Str(1).c_str(), cb, r, size);
+        Logf("[REG] RegQueryValue root=%04X sub=%s cb=%lu -> %ld size=%lu\n",
+             a.Word(0), a.Str(1).c_str(), cb, r, size);
         out = r;
         return true;
     }
@@ -10031,6 +10372,99 @@ static bool DispatchApi7GdiMm(const std::string& name, const Import& im,
                               nullptr, nullptr, nullptr);
             if (r != ERROR_SUCCESS) break;
             if (buf[0] == 0) continue;
+            // 濾掉 Wine/現代 HKCR 鍵（*、CLSID 等）：Win3.1
+            // REG.DAT 只有 .副檔名與程式關聯鍵，REGEDIT 見
+            // 現代鍵誤判資料庫損壞（第二十一輪）
+            if (root == HKEY_CLASSES_ROOT &&
+                !(buf[0] == L'.' ||
+                  (buf[0] >= L'A' && buf[0] <= L'Z') ||
+                  (buf[0] >= L'a' && buf[0] <= L'z')))
+                continue;
+            if (root == HKEY_CLASSES_ROOT &&
+                (_wcsicmp(buf, L"CLSID") == 0 ||
+                 _wcsicmp(buf, L"Interface") == 0 ||
+                 _wcsicmp(buf, L"TypeLib") == 0 ||
+                 _wcsicmp(buf, L"AppID") == 0 ||
+                 _wcsicmp(buf, L"Wow6432Node") == 0))
+                continue;
+            // 含點 ProgID（ADODB.Command 等現代鍵）與無預設值
+            // 鍵一併濾掉：REGEDIT 逐鍵 RegQueryValue，失敗即判
+            // 資料庫損壞跳錯誤框（第二十一輪）
+            if (root == HKEY_CLASSES_ROOT && buf[0] != L'.' &&
+                wcschr(buf, L'.'))
+                continue;
+            if (root == HKEY_CLASSES_ROOT) {
+                HKEY sub = nullptr;
+                bool hasDef = false;
+                if (RegOpenKeyExW(root, buf, 0, KEY_QUERY_VALUE,
+                                  &sub) == ERROR_SUCCESS) {
+                    DWORD t = 0, cb = 0;
+                    wchar_t vbuf[128] = {};
+                    cb = sizeof(vbuf);
+                    hasDef = RegQueryValueExW(
+                                 sub, nullptr, nullptr, &t,
+                                 (LPBYTE)vbuf, &cb) ==
+                                 ERROR_SUCCESS &&
+                             t == REG_SZ && vbuf[0] != 0;
+                    RegCloseKey(sub);
+                }
+                if (!hasDef && buf[0] != L'.') continue;
+                // 非副檔名鍵只回被副檔名預設值引用的 ProgID
+                // （虛擬 Win16 REG.DAT 視圖；ADSystemInfo 等
+                // 現代 COM 鍵使 REGEDIT 誤判損壞，第二十一輪）
+                if (buf[0] != L'.') {
+                    static std::set<std::wstring> progIds;
+                    static bool progIdsInit = false;
+                    if (!progIdsInit) {
+                        progIdsInit = true;
+                        for (DWORD i2 = 0; i2 < 4096; ++i2) {
+                            wchar_t b2[256] = {}; DWORD s2 = 256;
+                            if (RegEnumKeyExW(root, i2, b2, &s2,
+                                              nullptr, nullptr,
+                                              nullptr, nullptr) !=
+                                ERROR_SUCCESS)
+                                break;
+                            if (b2[0] != L'.') continue;
+                            HKEY sk = nullptr;
+                            if (RegOpenKeyExW(root, b2, 0,
+                                              KEY_QUERY_VALUE,
+                                              &sk) != ERROR_SUCCESS)
+                                continue;
+                            wchar_t vb[128] = {}; DWORD cb2 = sizeof(vb), t2 = 0;
+                            if (RegQueryValueExW(sk, nullptr, nullptr,
+                                                 &t2, (LPBYTE)vb,
+                                                 &cb2) == ERROR_SUCCESS &&
+                                vb[0]) {
+                                // ProgID 本身須有預設值（cplfile
+                                // 在 Wine 無，REGEDIT 查詢失敗判損壞）
+                                HKEY pk = nullptr;
+                                bool pidOk = false;
+                                if (RegOpenKeyExW(root, vb, 0,
+                                                  KEY_QUERY_VALUE,
+                                                  &pk) == ERROR_SUCCESS) {
+                                    wchar_t pv[128] = {};
+                                    DWORD pcb = sizeof(pv), pt = 0;
+                                    pidOk = RegQueryValueExW(
+                                                pk, nullptr, nullptr,
+                                                &pt, (LPBYTE)pv,
+                                                &pcb) == ERROR_SUCCESS &&
+                                            pv[0];
+                                    RegCloseKey(pk);
+                                }
+                                if (pidOk) {
+                                    std::wstring pid = vb;
+                                    for (auto& ch : pid) ch = towlower(ch);
+                                    progIds.insert(pid);
+                                }
+                            }
+                            RegCloseKey(sk);
+                        }
+                    }
+                    std::wstring low = buf;
+                    for (auto& ch : low) ch = towlower(ch);
+                    if (!progIds.count(low)) continue;
+                }
+            }
             if (seen++ == want) break;
             r = ERROR_NO_MORE_ITEMS;
         }
@@ -14390,9 +14824,57 @@ static uint32_t DispatchApi(const Import& im) {
         return (uint16_t)(int16_t)((n * d + (m > 0 ? m / 2 : -m / 2)) / m);
     }
     // CTL3D 攔截子集：註冊/子類化回 TRUE，控制項維持標準外觀
-    if (name.rfind("Ctl3d", 0) == 0) {
+    // by-name import 常為全大寫（CTL3DREGISTER），大小寫不敏感比對
+    if (UpperStr(name).rfind("CTL3D", 0) == 0) {
         Logf("[CTL3D] %s 攔截回 1\n", name.c_str());
-        return name == "Ctl3dGetVer" ? 0x0200 : 1;
+        return UpperStr(name) == "CTL3DGETVER" ? 0x0200 : 1;
+    }
+    // KERNEL.310 LocalHandleDelta（WRITE 使用）：delta 非 0 設定並
+    // 回傳，0 回傳目前值（預設 0x20，Wine/ReactOS local heap 慣例）
+    if (name == "LocalHandleDelta") {
+        ApiArgs a({2});
+        static uint16_t delta = 0x20;
+        if (a.Word(0)) delta = a.Word(0);
+        return delta;
+    }
+    if (name == "GlobalWire" || name == "GlobalUnwire") {
+        ApiArgs a({2});
+        return a.Word(0);  // wire=鎖定回 selector 近似
+    }
+    if (name == "LocalFlags" || name == "IsTask" ||
+        name == "GetAppCompatFlags" || name == "GetFontAssocStatus" ||
+        name == "ImpQueryIME") {
+        ApiArgs a({2});
+        (void)a;
+        return name == "IsTask" ? 1 : 0;
+    }
+    if (name == "LocalShrink") {
+        ApiArgs a({4});
+        (void)a;
+        return 0x8000;  // 近似可用 local heap
+    }
+    if (name == "LocalCountFree" || name == "LocalHeapSize") {
+        return 0x8000;
+    }
+    if (name == "GetHeapSpaces") {
+        ApiArgs a({4});
+        (void)a;
+        return 0x8000;
+    }
+    if (name == "GetNextDriver") {
+        ApiArgs a({2, 4, 4});
+        (void)a;
+        return 0;  // 無更多驅動
+    }
+    if (name == "RegisterShellHook") {
+        ApiArgs a({2, 2});
+        (void)a;
+        return 1;
+    }
+    if (UpperStr(name) == "CPLAPPLET") {
+        ApiArgs a({2, 2, 4, 4});
+        (void)a;
+        return 0;  // CPL applet 攔截（CONTROL 圖示另行處理）
     }
     // WIN87EM.#1 _fpMath：register 呼叫，BX=功能碼（Wine win87em.spec
     // 與公開文件）：0 安裝(AX=0 成功) 1 FINIT 2 終止 3 設錯誤處理
@@ -15036,6 +15518,17 @@ static uint32_t DispatchApi(const Import& im) {
         PAINTSTRUCT ps{};
         HDC dc = h ? BeginPaint(h, &ps) : nullptr;
         if (h) g_paintValidated[h] = true;
+        // 宿主 update region 已被驗證清空時 BeginPaint clip 為空，
+        // guest RectVisible 全回 0 跳過繪製（CONTROL CPL 圖示，
+        // 第二十一輪）：擴 clip 到全 client、rcPaint 同步
+        if (dc && (ps.rcPaint.right <= ps.rcPaint.left ||
+                   ps.rcPaint.bottom <= ps.rcPaint.top)) {
+            RECT rc; GetClientRect(h, &rc);
+            HRGN rgn = CreateRectRgnIndirect(&rc);
+            SelectClipRgn(dc, rgn);
+            DeleteObject(rgn);
+            ps.rcPaint = rc;
+        }
         if (h && g_needErase.count(h)) {
             ps.fErase = TRUE;
             g_needErase.erase(h);
@@ -15517,6 +16010,14 @@ static uint32_t DispatchApi(const Import& im) {
         uint16_t sel, off; a.FarPtr(1, sel, off);
         int id; std::string rname;
         ResNameArg(sel, off, id, rname);
+        // 系統 OBM bitmap（32738-32767，hInstance=NULL）：
+        // 宿主 LoadBitmapW(NULL, id)（MPLAYER Sbutton 圖示，
+        // 第二十一輪）
+        if (a.Word(0) == 0 && id >= 32738 && id <= 32767) {
+            HBITMAP hb = LoadBitmapW(nullptr,
+                                     MAKEINTRESOURCEW(id));
+            if (hb) return GuestGdiObj(hb);
+        }
         NeModule* owner = ModuleByHandle(a.Word(0));
         if (!owner) owner = &g_ne;
         const NeResource* r = FindResIn(*owner, 2, id, rname);
@@ -16044,6 +16545,9 @@ static uint32_t DispatchApi(const Import& im) {
         uint16_t prev = g_selectedGdi[dc].count(type)
                             ? g_selectedGdi[dc][type] : 0;
         HGDIOBJ prevObj = SelectObject(dc, obj);
+        if (!prevObj)
+            Logf("[GDI] SelectObject 失敗 dc=%04X obj=%04X type=%lu\n",
+                 a.Word(0), a.Word(1), type);
         if (!prev && prevObj) prev = GuestGdiObj(prevObj, true);
         g_selectedGdi[dc][type] = a.Word(1);
         return prev;
@@ -16150,6 +16654,8 @@ static uint32_t DispatchApi(const Import& im) {
                 old = (HFONT)SelectObject(dc, use);
             }
             GetTextExtentPoint32W(dc, w.c_str(), (int)w.size(), &sz);
+            Logf("[GDI] GetTextExtent %ls -> %ldx%ld guestFont=%d\n",
+                 w.c_str(), sz.cx, sz.cy, (int)!use);
             if (use) { SelectObject(dc, old); DeleteObject(use); }
         }
         return MAKELONG((uint16_t)sz.cx, (uint16_t)sz.cy);
@@ -16565,7 +17071,7 @@ static uint32_t DispatchApi(const Import& im) {
         lf.lfClipPrecision = (BYTE)a.Word(10);
         lf.lfQuality = (BYTE)a.Word(11);
         lf.lfPitchAndFamily = (BYTE)a.Word(12);
-        std::wstring face = MapFontFace(ToWide(a.Str(13)));
+        std::wstring face = MapFontFace(ToWide(a.Str(13)), lf.lfCharSet);
         wcsncpy(lf.lfFaceName, face.c_str(), LF_FACESIZE - 1);
         return GuestGdiObj(CreateFontIndirectW(&lf));
     }
@@ -17043,7 +17549,7 @@ static uint32_t DispatchApi(const Import& im) {
                 bits[i] = g_mem.Read8(sel, (uint16_t)(off + i));
             bitsPtr = bits.data();
         }
-        uint16_t g = GuestGdiObj(CreateBitmap(w, h, planes, bpp, bitsPtr));
+        uint16_t g = GuestGdiObj(CreateGuestBitmap(w, h, planes, bpp, bitsPtr));
         Logf("[GDI] CreateBitmap %dx%d planes=%u bpp=%u -> %04X\n",
              w, h, planes, bpp, g);
         return g;
@@ -17056,8 +17562,8 @@ static uint32_t DispatchApi(const Import& im) {
         int h = (int16_t)g_mem.Read16(sel, (uint16_t)(off + 4));
         int planes = g_mem.Read8(sel, (uint16_t)(off + 8));
         int bpp = g_mem.Read8(sel, (uint16_t)(off + 9));
-        return GuestGdiObj(CreateBitmap(w, h, planes ? planes : 1,
-                                        bpp ? bpp : 1, nullptr));
+        return GuestGdiObj(CreateGuestBitmap(w, h, planes ? planes : 1,
+                                             bpp ? bpp : 1, nullptr));
     }
     if (name == "CreateDIBitmap" || name == "StretchDIBits" ||
         name == "SetDIBitsToDevice") {
@@ -17826,8 +18332,9 @@ static uint32_t DispatchApi(const Import& im) {
             envSel = GuestGlobalAlloc(0, 256);
             const char* env = "PATH=C:\\WINDOWS;C:\\WINDOWS\\SYSTEM\0"
                               "COMSPEC=C:\\WINDOWS\\SYSTEM\\CMD.EXE\0"
-                              "TEMP=C:\\WINDOWS\\TEMP\0\0";
-            for (int i = 0; i < 120; ++i)
+                              "TEMP=C:\\WINDOWS\\TEMP\0"
+                              "BLASTER=A220 I5 D1 H5 P330 T6\0\0";
+            for (int i = 0; i < 160; ++i)
                 g_mem.Write8(envSel, (uint16_t)i, (uint8_t)env[i]);
         }
         return (uint32_t)envSel << 16;
@@ -17853,13 +18360,25 @@ static uint32_t DispatchApi(const Import& im) {
     if (name == "GetWindowsDirectory" || name == "GetSystemDirectory") {
         ApiArgs a({4, 2});
         uint16_t sel, off; a.FarPtr(0, sel, off);
-        wchar_t buf[MAX_PATH] = {};
-        UINT n = name == "GetWindowsDirectory"
-                     ? GetWindowsDirectoryW(buf, MAX_PATH)
-                     : GetSystemDirectoryW(buf, MAX_PATH);
-        std::string text = FromWide(buf);
+        // 回 guest 路徑（第二十一輪）：由 exe 路徑找 WINDOWS
+        // 目錄推導 C:\\WINDOWS[\\SYSTEM]，舊碼回宿主 Wine
+        // C:\\windows\\system32 使 CONTROL 列舉 CPL 找錯地方
+        std::string up = UpperStr(g_ne.path);
+        for (auto& ch : up) if (ch == '\\') ch = '/';
+        std::string text;
+        size_t wp = up.find("/WINDOWS/");
+        if (wp != std::string::npos) {
+            text = "C:\\WINDOWS";
+            if (name == "GetSystemDirectory") text += "\\SYSTEM";
+        } else {
+            wchar_t buf[MAX_PATH] = {};
+            UINT n = name == "GetWindowsDirectory"
+                         ? GetWindowsDirectoryW(buf, MAX_PATH)
+                         : GetSystemDirectoryW(buf, MAX_PATH);
+            text = n ? FromWide(buf) : "C:\\WINDOWS";
+        }
         if (sel && a.Word(1) > 0) WriteGuestStr(sel, off, text, a.Word(1));
-        return n ? (uint32_t)text.size() : 0;
+        return (uint32_t)text.size();
     }
     if (name == "GetDriveType") {
         ApiArgs a({2});
@@ -19504,6 +20023,21 @@ static uint32_t DispatchApi(const Import& im) {
         heap.next = (uint16_t)std::max<int>(a.Word(1), 0x10);
         heap.next = (uint16_t)((heap.next + 15) & ~15);
         heap.limit = a.Word(2);
+        // Borland DLL CRT 以 LocalInit(DS,0,heapSize) 呼叫：heap
+        // 實際在 DGROUP 資料尾之後，start=0 照字面配置會覆寫
+        // 初始化資料（CTCCW CTCheckBox 註冊名被環境字串蓋掉，
+        // 第二十一輪）。start 落在資料區內時移到資料尾。
+        auto il = g_segInitLen.find(seg);
+        if (il != g_segInitLen.end() && a.Word(1) < il->second &&
+            il->second < 0xF000) {
+            uint32_t span = a.Word(2) > a.Word(1)
+                                ? a.Word(2) - a.Word(1) : 0x400;
+            heap.next = (uint16_t)((il->second + 15) & ~15u);
+            heap.limit = (uint16_t)std::min<uint32_t>(
+                heap.next + std::max<uint32_t>(span, 0x400), 0xF000);
+            Logf("[MEM] LocalInit heap 移至資料尾 next=%04X limit=%04X\n",
+                 heap.next, heap.limit);
+        }
         g_localHeaps[seg] = heap;
         Logf("[MEM] LocalInit seg=%04X start=%04X end=%04X\n",
              seg, a.Word(1), a.Word(2));
@@ -19680,6 +20214,14 @@ static int ApiParamBytes(const std::string& name) {
         {"MyAlloc", 6}, {"EntryAddrProc", 4}, {"SetOwner", 4}, {"PatchCodeHandle", 2},
         {"_fpMath", 0}, {"__WinEm87Info", 6}, {"__WinEm87Restore", 6}, {"__WinEm87Save", 6},
         {"SetMessageQueue", 2}, {"MulDiv", 6},
+        {"LocalHandleDelta", 2}, {"GlobalWire", 2}, {"GlobalUnwire", 2},
+        {"LocalFlags", 2}, {"IsTask", 2}, {"GetAppCompatFlags", 2},
+        {"GetFontAssocStatus", 2}, {"ImpQueryIME", 2}, {"LocalShrink", 4},
+        {"LocalCountFree", 0}, {"LocalHeapSize", 0}, {"GetHeapSpaces", 4},
+        {"GetNextDriver", 10}, {"RegisterShellHook", 4}, {"CplApplet", 10},
+        {"Ctl3dEnabled", 0}, {"Ctl3dColorChange", 0},
+        {"Ctl3dWinIniChange", 0}, {"Ctl3dSubclassCtlEx", 4},
+        {"Ctl3dAutoSubclassEx", 4},
         {"FatalAppExit", 6}, {"WinHelp", 12}, {"_wsprintf", 0},
         {"hmemcpy", 12}, {"MoveToEx", 10}, {"GetCurrentPositionEx", 6},
         {"OpenSound", 0}, {"CloseSound", 0}, {"SetVoiceQueueSize", 4},
