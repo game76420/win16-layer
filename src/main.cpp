@@ -2449,7 +2449,13 @@ static bool LoadModuleInto(NeModule& mod, const std::string& path,
                         } else if (type == 2) {
                             g_mem.Write16(sel, cur, SEL_AHCONST);
                         } else if (type == 5) {
-                            g_mem.Write16(sel, cur, coff);
+                            // offset-only：magic 常數值編碼在 offset
+                            // 本身（mov cx,OFFSET __AHSHIFT 形式），
+                            // 必須寫值 8/3/0x0425 不是欄位偏移
+                            // （第十七輪 microman 上半黑根因）
+                            g_mem.Write16(sel, cur,
+                                          isAhIncr ? 8 :
+                                          isAhShift ? 3 : 0x0425);
                         }
                         if (additive || next == 0xFFFF) break;
                         cur = next;
@@ -4618,6 +4624,14 @@ static std::string OrdinalName(const std::string& modIn, int ord) {
         {"KERNEL", 171, "AllocDStoCSAlias"}, {"KERNEL", 175, "AllocSelector"}, {"KERNEL", 176, "FreeSelector"}, 
         {"KERNEL", 177, "PrestoChangoSelector"}, {"KERNEL", 178, "__WINFLAGS"}, {"KERNEL", 184, "GlobalDosAlloc"}, {"KERNEL", 185, "GlobalDosFree"}, 
         {"WINNLS", 16, "WINNLSEnableIME"}, {"WINNLS", 18, "WINNLSGetEnableStatus"},
+        // BWCC 匯出表靜態查證（KLOKS 附 BWCC.DLL resident/
+        // nonresident names，第十七輪）
+        {"BWCC", 1, "BWCCSpecialLoadDialog"}, {"BWCC", 2, "BWCCDialogBox"},
+        {"BWCC", 3, "BWCCDialogBoxParam"}, {"BWCC", 4, "BWCCCreateDialog"},
+        {"BWCC", 5, "BWCCCreateDialogParam"}, {"BWCC", 6, "BWCCDefDlgProc"},
+        {"BWCC", 9, "BWCCMessageBox"}, {"BWCC", 10, "BWCCGetPattern"},
+        {"BWCC", 11, "BWCCGetVersion"}, {"BWCC", 12, "BWCCMangleDialog"},
+        {"BWCC", 14, "BWCCDefWindowProc"}, {"BWCC", 15, "BWCCDefMDIChildProc"},
         {"GDI", 181, "RectInRegion"}, {"GDI", 196, "SetMetaFileBitsBetter"},
         {"GDI", 472, "GetViewportExtEx"}, {"GDI", 473, "GetViewportOrgEx"},
         {"GDI", 474, "GetWindowExtEx"}, {"GDI", 475, "GetWindowOrgEx"},
@@ -6577,7 +6591,7 @@ static bool DispatchApi7(const std::string& name, const Import& im,
         // INT 21h 子集轉宿主（部分實作，明標）：AH=功能號
         Cpu& c = g_cpu;
         uint8_t ah = (c.AX() >> 8) & 0xFF;
-        Logf("[KERNEL] Dos3Call AH=%02X（子集）\n", ah);
+        Logf("[KERNEL] Dos3Call AH=%02X BX=%04X CX=%04X DS:DX=%04X:%04X（子集）\n", ah, c.BX(), c.CX(), c.DS(), c.DX());
         auto setCarry = [&](bool on) {
             c.cf = on;
         };
@@ -6655,6 +6669,42 @@ static bool DispatchApi7(const std::string& name, const Import& im,
                 c.CX() = (st.wHour << 8) | st.wMinute;
                 c.DX() = (st.wSecond << 8) | (st.wMilliseconds / 10);
                 setCarry(false);
+                break;
+            }
+            case 0x3D: case 0x3C: {  // 開啟/建立 DS:DX（Leonard 實測）
+                std::string name = g_mem.ReadStr(c.DS(), c.DX());
+                std::string path = name;
+                FILE* probe = fopen(path.c_str(), "rb");
+                if (probe) fclose(probe);
+                else if (!g_dosBaseDir.empty()) {
+                    size_t sl = path.find_last_of("\\/");
+                    std::string alt = g_dosBaseDir +
+                        (sl == std::string::npos ? path
+                                                 : path.substr(sl + 1));
+                    FILE* p2 = fopen(alt.c_str(), "rb");
+                    if (p2) { fclose(p2); path = alt; }
+                    else if (name.find(':') == std::string::npos)
+                        path = g_dosBaseDir + name;
+                }
+                int al = c.AX() & 0xFF;
+                const char* mode = ah == 0x3C ? "wb+" :
+                    (al & 3) == 1 ? "ab" : (al & 3) == 2 ? "rb+" : "rb";
+                FILE* f = fopen(path.c_str(), mode);
+                if (!f && (al & 3) == 2) f = fopen(path.c_str(), "rb");
+                Logf("[KERNEL] Dos3Call AH=%02X %s -> %s\n", ah,
+                     name.c_str(), f ? "OK" : "失敗");
+                if (!f) { setCarry(true); c.AX() = 2; break; }
+                c.AX() = GuestFile(f);
+                setCarry(false);
+                break;
+            }
+            case 0x41: {  // 刪除 DS:DX
+                std::string name = g_mem.ReadStr(c.DS(), c.DX());
+                std::string path = name.find(':') == std::string::npos
+                    ? g_dosBaseDir + name : name;
+                bool ok = remove(path.c_str()) == 0;
+                setCarry(!ok);
+                if (!ok) c.AX() = 2;
                 break;
             }
             default:
@@ -13405,6 +13455,27 @@ static uint32_t DispatchApi(const Import& im) {
             Logf("[API] %s.%s\n", im.module.c_str(), name.c_str());
     }
     auto& c = g_cpu;
+    // BWCC 攔截子集（第十七輪）：Borland 對話框/MessageBox 轉
+    // USER 等效（控制項維持標準外觀，明標降級）
+    if (name.rfind("BWCC", 0) == 0) {
+        if (name == "BWCCGetPattern") {
+            ApiArgs a({2}); (void)a;
+            return GuestGdiObj(GetStockObject(LTGRAY_BRUSH), true);
+        }
+        if (name == "BWCCGetVersion") { ApiArgs a({}); (void)a; return 0x0200; }
+        if (name == "BWCCMangleDialog" ||
+            name == "BWCCSpecialLoadDialog") {
+            ApiArgs a({4, 4, 4, 4}); (void)a; return 0;
+        }
+        if (name == "BWCCDialogBox") name = "DialogBox";
+        else if (name == "BWCCDialogBoxParam") name = "DialogBoxParam";
+        else if (name == "BWCCCreateDialog") name = "CreateDialog";
+        else if (name == "BWCCCreateDialogParam") name = "CreateDialogParam";
+        else if (name == "BWCCMessageBox") name = "MessageBox";
+        else if (name == "BWCCDefDlgProc") name = "DefDlgProc";
+        else if (name == "BWCCDefWindowProc" ||
+                 name == "BWCCDefMDIChildProc") name = "DefWindowProc";
+    }
     // Shrinker self-load kernel thunk（loader table 填入）
     if (name == "MyAlloc") {
         // 簽名 MyAlloc(wFlags, dwSize)：loader 反組譯證實
@@ -14284,6 +14355,26 @@ static uint32_t DispatchApi(const Import& im) {
     }
     if (name == "LocalReAlloc") {
         ApiArgs a({2, 2, 2});
+        // per-segment heap（VB 型別表陣列）：舊碼只查主 heap，
+        // 資料沒複製就搬到清零新塊，registry 鏈成環死迴圈
+        // （第十七輪 Chinese Solitaire 根因）
+        auto hit = g_localHeaps.find(g_cpu.DS());
+        if (hit != g_localHeaps.end()) {
+            auto bit = hit->second.blocks.find(a.Word(0));
+            if (bit != hit->second.blocks.end()) {
+                if (bit->second.size >= a.Word(1)) return a.Word(0);
+                uint16_t oldSize = bit->second.size;
+                uint16_t nh = GuestLocalAlloc(a.Word(2), a.Word(1));
+                if (!nh) return 0;
+                int n = std::min<int>(oldSize, a.Word(1));
+                for (int i = 0; i < n; ++i)
+                    g_mem.Write8(g_cpu.DS(), (uint16_t)(nh + i),
+                                 g_mem.Read8(g_cpu.DS(),
+                                             (uint16_t)(a.Word(0) + i)));
+                hit->second.blocks[a.Word(0)].used = false;
+                return nh;
+            }
+        }
         auto it = g_localBlocks.find(a.Word(0));
         if (it != g_localBlocks.end() && it->second.size >= a.Word(1))
             return a.Word(0);
@@ -14321,7 +14412,8 @@ static uint32_t DispatchApi(const Import& im) {
         int r = (name == "lstrcmpi") ? _stricmp(s1.c_str(), s2.c_str())
                                      : strcmp(s1.c_str(), s2.c_str());
         static int cmpLog = 0;
-        if (cmpLog < 30 || cmpLog % 50000 == 0) { ++cmpLog;
+        ++cmpLog;
+        if (cmpLog <= 30 || cmpLog % 50000 == 0) {
             Logf("[STR] %s \"%s\" vs \"%s\" -> %d\n", name.c_str(),
                  s1.c_str(), s2.c_str(), r); }
         return (uint16_t)(r < 0 ? -1 : (r > 0 ? 1 : 0));
@@ -18595,7 +18687,13 @@ static int ApiParamBytes(const std::string& name) {
         {"AppendMenu", 10}, {"InsertMenu", 12}, {"DeleteMenu", 6}, {"RemoveMenu", 6}, 
         {"CheckMenuItem", 6}, {"EnableMenuItem", 6}, {"GetSubMenu", 4}, {"DestroyMenu", 2}, {"ChangeMenu", 12}, 
         {"GetMenu", 2}, {"SetMenu", 4}, {"TrackPopupMenu", 16}, {"DrawMenuBar", 2}, 
-        {"DialogBox", 12}, {"DialogBoxParam", 16}, {"CreateDialog", 12}, {"CreateDialogParam", 16}, 
+        {"DialogBox", 12}, {"DialogBoxParam", 16}, {"CreateDialog", 12}, {"CreateDialogParam", 16},
+        {"BWCCDialogBox", 12}, {"BWCCDialogBoxParam", 16},
+        {"BWCCCreateDialog", 12}, {"BWCCCreateDialogParam", 16},
+        {"BWCCMessageBox", 12}, {"BWCCDefDlgProc", 10},
+        {"BWCCDefWindowProc", 10}, {"BWCCDefMDIChildProc", 10},
+        {"BWCCGetPattern", 2}, {"BWCCGetVersion", 0},
+        {"BWCCMangleDialog", 16}, {"BWCCSpecialLoadDialog", 16}, 
         {"EndDialog", 4}, {"GetDlgItem", 4}, {"SetDlgItemText", 8}, {"GetDlgItemText", 10}, 
         {"SendDlgItemMessage", 12}, {"CheckDlgButton", 6}, {"IsDlgButtonChecked", 4}, {"SetDlgItemInt", 8}, 
         {"GetDlgItemInt", 10}, {"GetWindowText", 8}, {"GetWindowTextLength", 2}, {"EnableWindow", 4}, 
