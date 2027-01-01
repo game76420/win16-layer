@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <io.h>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -104,11 +105,19 @@ struct GuestMem {
     uint16_t Alias(uint16_t sel) {
         auto it = segs.find(sel);
         if (it == segs.end()) return 0;
-        while (segs.count(nextSel)) nextSel += 8;
+        // selector parity（第二十二輪）：回奇數 selector 並
+        // 註冊偶/奇配對＋複製 base，guest 以 |1 形式使用
+        // 不落到未註冊 selector（Leonardo/Chinese Solitaire）
+        while (segs.count(nextSel) || segs.count((uint16_t)(nextSel + 1)))
+            nextSel += 8;
         uint16_t alias = nextSel;
         nextSel += 8;
         segs[alias] = it->second;
-        return alias;
+        segs[(uint16_t)(alias + 1)] = it->second;
+        size_t base = bases.count(sel) ? bases[sel] : 0;
+        bases[alias] = base;
+        bases[(uint16_t)(alias + 1)] = base;
+        return (uint16_t)(alias + 1);
     }
     bool Resize(uint16_t sel, size_t size) {
         auto it = segs.find(sel);
@@ -1373,7 +1382,7 @@ static void CpuStep(Cpu& c) {
                     }
                 }
                 const char* mode = ah == 0x3C ? "wb+" :
-                    (al & 3) == 1 ? "ab" : (al & 3) == 2 ? "rb+" : "rb";
+                    (al & 3) == 1 ? "rb+" : (al & 3) == 2 ? "rb+" : "rb";
                 FILE* f = fopen(path.c_str(), mode);
                 if (!f && (al & 3) == 2) f = fopen(path.c_str(), "rb");
                 Logf("[DOS] INT21 AH=%02X %s -> %s\n", ah, name.c_str(),
@@ -1404,6 +1413,12 @@ static void CpuStep(Cpu& c) {
                 }
                 auto it = g_dosFiles.find(c.BX());
                 if (it == g_dosFiles.end()) { c.cf = true; c.AX() = 6; return; }
+                if (c.CX() == 0) {  // 寫 0 bytes 截斷/擴張
+                    fflush(it->second);
+                    long pos = ftell(it->second);
+                    if (pos >= 0) _chsize_s(_fileno(it->second), pos);
+                    c.AX() = 0; c.cf = false; return;
+                }
                 int n = 0;
                 for (int i = 0; i < c.CX(); ++i)
                     if (fputc(g_mem.Read8(c.DS(), (uint16_t)(c.DX() + i)),
@@ -1557,6 +1572,10 @@ static void CpuStep(Cpu& c) {
         }
         if (n == 0x33) { c.AX() = 0; c.BX() = 0; return; }  // 滑鼠：無
         if (n == 0x3F) return;  // overlay 管理略過
+        // INT 34-3E：MS FPU emulator 中斷（__ftol 等 helper，
+        // VBRUN seg33 INT 3D）。本層模擬 D8-DF 硬體 FPU，
+        // 前置 FPU 指令已執行，emulator 入口作 NOP
+        if (n >= 0x34 && n <= 0x3E) return;
         if (n == 0x2F) {  // DOS multiplex 子集（第十九輪 Win3.1 應用程式實測）
             uint16_t ax = c.AX();
             Logf("[DOS] INT2F AX=%04X BX=%04X CX=%04X DX=%04X\n",
@@ -3056,6 +3075,20 @@ static uint32_t CallGuestDS(uint16_t sel, uint16_t off,
         int depth = g_callbackDepth < 0 ? 0
                     : (g_callbackDepth > 15 ? 15 : g_callbackDepth);
         c.SS() = c.DS();
+        // VB 程式：VB API dispatch 在 app DGROUP SS:[0020]，
+        // VBX control proc 以 jmp far SS:[0020] 呼叫，SS 必須
+        // 是 app DGROUP（真 Win16 task stack 本來就是）。
+        // SS=DS（VBX DGROUP）會跳進字串（CAS31 CMDIALOG
+        // WM_CHILDACTIVATE 跳 6E6F:206B，第二十二輪）
+        if (!dsSel) {
+            bool isVb = false;
+            for (auto& dll : g_dlls)
+                if (UpperStr(dll->moduleName).rfind("VBRUN", 0) == 0)
+                    isVb = true;
+            uint16_t appSel = g_ne.DataSel();
+            if (isVb && appSel && g_mem.Valid(appSel))
+                c.SS() = appSel;
+        }
         c.SP() = (uint16_t)(0xFFFE - depth * 0x1000);
     }
     // Pascal：參數由左至右 push
@@ -3305,6 +3338,31 @@ struct LocalHeap {
     uint16_t limit = 0;  // 0=不限（segment 大小）
 };
 static std::map<uint16_t, LocalHeap> g_localHeaps;
+// movable local handle 對映（第二十二輪 CAS31/Chinese
+// Solitaire FindType 成環根因）：handle=初始 offset 保持
+// 穩定，LocalReAlloc 搬移後 map 更新目前 offset，
+// LocalLock(handle) 回目前 offset。舊碼 realloc 回新
+// offset、LocalLock 回 handle 本身，guest 寫舊址覆寫
+// 相鄰節點。key=(heap selector, handle)
+static std::map<std::pair<uint16_t, uint16_t>, uint16_t> g_localHandles;
+static std::set<std::pair<uint16_t, uint16_t>> g_localMovable;
+static std::map<std::pair<uint16_t, uint16_t>, int> g_localLockCount;
+// heap selector 偶/奇正規化
+static uint16_t LocalHeapNorm(uint16_t ds, bool& perSeg) {
+    if (g_localHeaps.count(ds)) { perSeg = true; return ds; }
+    uint16_t alt = ds ^ 1;
+    if (g_localHeaps.count(alt)) { perSeg = true; return alt; }
+    perSeg = false;
+    return ds;
+}
+static uint16_t LocalHandleResolve(uint16_t heapSel, uint16_t h) {
+    auto it = g_localHandles.find({heapSel, h});
+    return it == g_localHandles.end() ? h : it->second;
+}
+static bool LocalOffsetIsLiveHandle(uint16_t heapSel, uint16_t off) {
+    auto it = g_localHandles.find({heapSel, off});
+    return it != g_localHandles.end() && it->second != off;
+}
 static uint16_t LocalHeapSel() {
     if (g_ne.autoDataSeg >= 1 &&
         g_ne.autoDataSeg <= (int)g_ne.segSelectors.size())
@@ -3317,57 +3375,61 @@ static COLORREF ResolveGuestColor(uint32_t c) {
     if (c & 0x80000000) return GetSysColor((int)(c & 0xFF));
     return c & 0xFFFFFF;
 }
-static uint16_t GuestLocalAlloc(uint16_t flags, uint16_t size) {
-    bool zeroInit = flags & 0x0040;  // LMEM_ZEROINIT
-    // DS 為 LocalInit 建立的 heap segment 時在該 heap 配置
-    auto hit = g_localHeaps.find(g_cpu.DS());
-    if (hit != g_localHeaps.end()) {
-        LocalHeap& heap = hit->second;
+// 內部 region 配置（first-fit 重用＋bump）
+static uint16_t AllocLocalRegion(uint16_t heapSel, bool perSeg,
+                                 uint16_t size, bool zeroInit) {
+    uint16_t alloc = (uint16_t)((std::max<uint16_t>(size, 1) + 15) & ~15);
+    if (perSeg) {
+        LocalHeap& heap = g_localHeaps[heapSel];
         for (auto& kv : heap.blocks) {
-            if (!kv.second.used && kv.second.size >= size) {
+            if (!kv.second.used && kv.second.size >= size &&
+                !LocalOffsetIsLiveHandle(heapSel, kv.first)) {
                 kv.second.used = true;
+                if (zeroInit)
+                    for (uint32_t i = 0; i < kv.second.size; ++i)
+                        g_mem.Write8(heapSel, (uint16_t)(kv.first + i), 0);
+                Logf("[MEM] LocalAlloc heap=%04X size=%u -> off=%04X (reuse)\n",
+                     heapSel, size, kv.first);
                 return kv.first;
             }
         }
         uint16_t off = heap.next;
-        uint16_t alloc = (uint16_t)((size + 15) & ~15);
-        // LocalInit 的 end 是初始 heap 大小，Win16 local heap 可
-        // 在 segment 內成長（VB 表單 heap 2KB 很快用滿，硬限會
-        // Unexpected error；Chinese Solitaire 實測，第十三輪）
         if ((uint32_t)off + alloc > 0xF000) return 0;
-        if (g_mem.Size(g_cpu.DS()) < (size_t)off + alloc)
-            g_mem.Resize(g_cpu.DS(), (size_t)off + alloc);
-        // heap 成長同步 GlobalSize（VB 以 GlobalSize 算剩餘
-        // 空間，舊值不更新判定耗盡 -> Out of memory 疑因，
-        // Chinese Solitaire，第十四輪）
-        auto git = g_globalBlocks.find(GlobalHandleNorm(g_cpu.DS()));
+        if (g_mem.Size(heapSel) < (size_t)off + alloc)
+            g_mem.Resize(heapSel, (size_t)off + alloc);
+        auto git = g_globalBlocks.find(GlobalHandleNorm(heapSel));
         if (git != g_globalBlocks.end() &&
             git->second.size < (uint32_t)off + alloc)
             git->second.size = (uint32_t)off + alloc;
         if (zeroInit)
             for (uint32_t i = 0; i < alloc; ++i)
-                g_mem.Write8(g_cpu.DS(), (uint16_t)(off + i), 0);
+                g_mem.Write8(heapSel, (uint16_t)(off + i), 0);
         heap.next = off + alloc;
         heap.blocks[off] = {alloc, true};
         Logf("[MEM] LocalAlloc heap=%04X size=%u -> off=%04X\n",
-             g_cpu.DS(), size, off);
+             heapSel, size, off);
         return off;
     }
-    uint16_t sel = LocalHeapSel();
+    uint16_t sel = heapSel;
     if (!sel) return 0;
-    // 先找可重用的空洞
     for (auto& kv : g_localBlocks) {
-        if (!kv.second.used && kv.second.size >= size) {
+        if (!kv.second.used && kv.second.size >= size &&
+            !LocalOffsetIsLiveHandle(sel, kv.first)) {
             kv.second.used = true;
             if (zeroInit)
                 for (uint32_t i = 0; i < kv.second.size; ++i)
                     g_mem.Write8(sel, (uint16_t)(kv.first + i), 0);
+            Logf("[MEM] LocalAlloc size=%u -> off=%04X (reuse)\n",
+                 size, kv.first);
             return kv.first;
         }
     }
     uint16_t off = g_localHeapNext;
-    uint16_t alloc = (uint16_t)((size + 15) & ~15);
-    if ((uint32_t)off + alloc > g_localHeapCeiling) return 0; // heap 上限（第二十輪依 NE header）
+    if ((uint32_t)off + alloc > g_localHeapCeiling) {
+        Logf("[MEM] LocalAlloc 失敗 size=%u next=%04X ceiling=%04X\n",
+             size, off, (uint16_t)g_localHeapCeiling);
+        return 0;
+    }
     Logf("[MEM] LocalAlloc size=%u -> off=%04X\n", size, off);
     g_localHeapNext = off + alloc;
     if (g_mem.Size(sel) < g_localHeapNext)
@@ -3377,6 +3439,66 @@ static uint16_t GuestLocalAlloc(uint16_t flags, uint16_t size) {
             g_mem.Write8(sel, (uint16_t)(off + i), 0);
     g_localBlocks[off] = {alloc, true};
     return off;
+}
+static void FreeLocalRegion(uint16_t heapSel, bool perSeg, uint16_t off) {
+    if (perSeg) {
+        auto hit = g_localHeaps.find(heapSel);
+        if (hit != g_localHeaps.end()) {
+            auto bit = hit->second.blocks.find(off);
+            if (bit != hit->second.blocks.end()) bit->second.used = false;
+        }
+    } else {
+        auto it = g_localBlocks.find(off);
+        if (it != g_localBlocks.end()) it->second.used = false;
+    }
+}
+static uint16_t LocalRegionSize(uint16_t heapSel, bool perSeg,
+                                uint16_t off) {
+    if (perSeg) {
+        auto hit = g_localHeaps.find(heapSel);
+        if (hit == g_localHeaps.end()) return 0;
+        auto bit = hit->second.blocks.find(off);
+        return bit == hit->second.blocks.end() ? 0 : bit->second.size;
+    }
+    auto it = g_localBlocks.find(off);
+    return it == g_localBlocks.end() ? 0 : it->second.size;
+}
+// 目前 DS 對應的 heap（per-seg 或主 heap）
+static uint16_t CurrentLocalHeap(bool& perSeg) {
+    uint16_t sel = LocalHeapNorm(g_cpu.DS(), perSeg);
+    if (perSeg) return sel;
+    return LocalHeapSel();
+}
+static uint16_t GuestLocalAlloc(uint16_t flags, uint16_t size) {
+    bool zeroInit = flags & 0x0040;  // LMEM_ZEROINIT
+    bool movable = flags & 0x0002;   // LMEM_MOVEABLE
+    bool perSeg;
+    uint16_t heapSel = CurrentLocalHeap(perSeg);
+    if (!movable) {
+        uint16_t off = AllocLocalRegion(heapSel, perSeg, size, zeroInit);
+        if (off) g_localHandles[{heapSel, off}] = off;
+        return off;
+    }
+    // movable：handle slot 物化到 guest memory，
+    // word@[handle]=block offset（VBRUN 直接解 handle，
+    // 第二十二輪 CAS31 FindType 成環根因）
+    uint16_t handle = AllocLocalRegion(heapSel, perSeg, 16, true);
+    if (!handle) return 0;
+    uint16_t block = size ? AllocLocalRegion(heapSel, perSeg, size,
+                                             zeroInit)
+                          : 0;
+    if (size && !block) {
+        FreeLocalRegion(heapSel, perSeg, handle);
+        return 0;
+    }
+    g_mem.Write16(heapSel, handle, block);
+    g_mem.Write8(heapSel, (uint16_t)(handle + 2), 0);
+    g_localHandles[{heapSel, handle}] = block;
+    g_localMovable.insert({heapSel, handle});
+    g_localLockCount[{heapSel, handle}] = 0;
+    Logf("[MEM] LocalAlloc movable heap=%04X size=%u handle=%04X block=%04X\n",
+         heapSel, size, handle, block);
+    return handle;
 }
 
 // GDI 物件：guest handle -> HGDIOBJ
@@ -3541,7 +3663,7 @@ static uint16_t GuestFile(FILE* f) {
     // handle 存 byte，0x102 被截成 2 寫入失敗。發最低可用
     // 小號（>=5、重用已關閉），與真 DOS 一致
     for (uint16_t g = 5; g < 255; ++g) {
-        if (!g_files.count(g)) {
+        if (!g_files.count(g) && !g_dosFiles.count(g)) {
             g_files[g] = f;
             return g;
         }
@@ -4180,6 +4302,9 @@ static void CALLBACK HostTimerProc(HWND hwnd, UINT, UINT_PTR id, DWORD time) {
 // SetWindowLong(GWL_WNDPROC) 覆寫的 guest 程序（前方 extern 宣告）
 std::map<HWND, std::pair<uint16_t, uint16_t>> g_wndProcOverride;
 static std::map<HWND, std::map<int, uint32_t>> g_windowLongs;
+// window extra bytes byte-addressable（第二十二輪：Word/Long
+// 互通，VB 控制項 cbWndExtra 存型別指標）
+static std::map<HWND, std::vector<uint8_t>> g_windowExtra;
 // FindText/ReplaceText：host FINDREPLACE 與 guest 結構同步
 static UINT g_findMsg = 0;  // RegisterWindowMessage(FINDMSGSTRING)
 static wchar_t g_findBuf[256] = {};
@@ -6335,32 +6460,7 @@ static HWND CreateDialogFromTemplate(const std::vector<uint8_t>& d,
     HWND firstFocus = nullptr;
     Logf("[DLG] template caption=%ls items=%d size=%dx%d\n",
          caption.c_str(), (int)items.size(), pw, ph);
-    std::vector<HWND> groupBoxes;
-    for (auto& item : items) {
-        HWND ctl = CreateGuestControl(item.cls, item.title, item.style,
-                                      item.x * 2, item.y * 2, item.cx * 2,
-                                      item.cy * 2, hwnd, item.id);
-        RECT cr{};
-        if (ctl) GetWindowRect(ctl, &cr);
-        Logf("[DLG] item cls=%ls id=%d pos=%d,%d size=%dx%d ctl=%p "
-             "visible=%d rect=%ld,%ld-%ld,%ld parent=%p\n",
-             item.cls.c_str(), item.id, item.x * 2, item.y * 2,
-             item.cx * 2, item.cy * 2, (void*)ctl,
-             ctl ? IsWindowVisible(ctl) : 0,
-             cr.left, cr.top, cr.right, cr.bottom,
-             ctl ? (void*)GetParent(ctl) : nullptr);
-        if (ctl && !firstFocus && UpperWide(item.cls) != L"STATIC")
-            firstFocus = ctl;
-        if (ctl && UpperWide(item.cls) == L"BUTTON" &&
-            (item.style & 0x0F) == BS_GROUPBOX)
-            groupBoxes.push_back(ctl);
-    }
-    // group box 全部降至 z-order 底層（Hangman 字母按鈕在
-    // group box 前後交錯建立，建立當下降底仍蓋住先建者）
-    for (HWND gb : groupBoxes)
-        SetWindowPos(gb, HWND_BOTTOM, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    if (firstFocus) SetFocus(firstFocus);
+    // 對話框 hook/NCCREATE/CREATE 在子控制項建立前（第二十二輪 MFC CDialog 附著，CTMIDI 等）
     if (procSel) {
         // MFC 對話框：INITDIALOG 前必須先送 hook + WM_NCCREATE，
         // AfxDlgProc 靠此附著 CDialog* this，否則 vtable 空槽
@@ -6404,6 +6504,34 @@ static HWND CreateDialogFromTemplate(const std::vector<uint8_t>& d,
         // 自訂 class 對話框的 WndProc 靠 WM_CREATE 初始化
         // （Hangman 遊戲狀態），一般 DlgProc 忽略即可
         CallGuest(procSel, procOff, {guest, WM_CREATE, 0, csSel, 0});
+    }
+    std::vector<HWND> groupBoxes;
+    for (auto& item : items) {
+        HWND ctl = CreateGuestControl(item.cls, item.title, item.style,
+                                      item.x * 2, item.y * 2, item.cx * 2,
+                                      item.cy * 2, hwnd, item.id);
+        RECT cr{};
+        if (ctl) GetWindowRect(ctl, &cr);
+        Logf("[DLG] item cls=%ls id=%d pos=%d,%d size=%dx%d ctl=%p "
+             "visible=%d rect=%ld,%ld-%ld,%ld parent=%p\n",
+             item.cls.c_str(), item.id, item.x * 2, item.y * 2,
+             item.cx * 2, item.cy * 2, (void*)ctl,
+             ctl ? IsWindowVisible(ctl) : 0,
+             cr.left, cr.top, cr.right, cr.bottom,
+             ctl ? (void*)GetParent(ctl) : nullptr);
+        if (ctl && !firstFocus && UpperWide(item.cls) != L"STATIC")
+            firstFocus = ctl;
+        if (ctl && UpperWide(item.cls) == L"BUTTON" &&
+            (item.style & 0x0F) == BS_GROUPBOX)
+            groupBoxes.push_back(ctl);
+    }
+    // group box 全部降至 z-order 底層（Hangman 字母按鈕在
+    // group box 前後交錯建立，建立當下降底仍蓋住先建者）
+    for (HWND gb : groupBoxes)
+        SetWindowPos(gb, HWND_BOTTOM, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (firstFocus) SetFocus(firstFocus);
+    if (procSel) {
         Logf("[DLG] WM_INITDIALOG proc=%04X:%04X guest=%04X\n",
              procSel, procOff, guest);
         uint32_t initRet = CallGuest(procSel, procOff,
@@ -6871,7 +6999,11 @@ static void LogFont16ToWide(uint16_t sel, uint16_t off, LOGFONTW& lf) {
     if (lf.lfCharSet == 0 &&
         (_stricmp(face.c_str(), "MS Sans Serif") == 0 ||
          _stricmp(face.c_str(), "Helv") == 0 ||
-         _stricmp(face.c_str(), "Small Fonts") == 0))
+         _stricmp(face.c_str(), "Small Fonts") == 0 ||
+         _stricmp(face.c_str(), "System") == 0 ||
+         _stricmp(face.c_str(), "Fixedsys") == 0 ||
+         _stricmp(face.c_str(), "Script") == 0 ||
+         face.empty()))
         lf.lfCharSet = 136;
     Logf("[GDI] CreateFont face=%s charset=%u h=%ld -> %ls\n",
          face.c_str(), lf.lfCharSet, lf.lfHeight, wface.c_str());
@@ -7184,12 +7316,22 @@ static bool DispatchApi7(const std::string& name, const Import& im,
     if (name == "AllocSelector" || name == "CreateSelector") {
         ApiArgs a({2});
         out = g_mem.Alias(a.Word(0));
-        if (!out) out = g_mem.Alloc(0x10000);
+        if (!out) {
+            uint16_t base = g_mem.Alloc(0x10000);
+            g_mem.segs[(uint16_t)(base + 1)] = g_mem.segs[base];
+            g_mem.bases[(uint16_t)(base + 1)] = 0;
+            out = (uint16_t)(base + 1);
+        }
         return true;
     }
     if (name == "FreeSelector") {
         ApiArgs a({2});
-        g_mem.Free(a.Word(0));
+        // 偶/奇配對一起清（第二十二輪 selector parity）
+        uint16_t fs = a.Word(0) & ~1;
+        g_mem.Free(fs);
+        g_mem.Free((uint16_t)(fs + 1));
+        g_mem.bases.erase(fs);
+        g_mem.bases.erase((uint16_t)(fs + 1));
         g_selBase.erase(a.Word(0));
         g_selLimit.erase(a.Word(0));
         out = 0;
@@ -7384,8 +7526,23 @@ static bool DispatchApi7(const std::string& name, const Import& im,
     }
     if (name == "LockSegment" || name == "UnlockSegment") {
         ApiArgs a({2});
-        uint16_t sel = a.Word(0) == 0xFFFF ? LocalHeapSel() : a.Word(0);
-        out = g_mem.Valid(sel) ? sel : 0;
+        // 參數是 segment number（-1=DGROUP），非 selector
+        // （第二十二輪 Leonardo segment 表 entry 0 根因）；
+        // 已是有效 selector 則原樣回
+        uint16_t n = a.Word(0);
+        uint16_t sel = 0;
+        if (n == 0xFFFF) sel = LocalHeapSel();
+        else if (g_mem.Valid(n)) sel = n;
+        else if (n >= 1 && n <= (int)g_ne.segSelectors.size())
+            sel = g_ne.segSelectors[n - 1];
+        else {
+            for (auto& dll : g_dlls)
+                if (n >= 1 && n <= (int)dll->segSelectors.size()) {
+                    sel = dll->segSelectors[n - 1];
+                    break;
+                }
+        }
+        out = sel && g_mem.Valid(sel) ? sel : 0;
         return true;
     }
     if (name == "GlobalDosAlloc") {
@@ -7421,6 +7578,15 @@ static bool DispatchApi7(const std::string& name, const Import& im,
             case 0x40: case 0x3F: {  // 寫/讀檔案 BX=handle CX=count DS:DX
                 auto it = g_files.find(c.BX());
                 if (it == g_files.end()) { setCarry(true); c.AX() = 6; break; }
+                // DOS 語意：寫 0 bytes = 截斷/擴張到目前位置
+                // （Jet temp DB 預擴 32KB，CAS31 第二十二輪）
+                if (ah == 0x40 && c.CX() == 0) {
+                    fflush(it->second);
+                    long pos = ftell(it->second);
+                    if (pos >= 0)
+                        _chsize_s(_fileno(it->second), pos);
+                    c.AX() = 0; setCarry(false); break;
+                }
                 uint32_t done = 0;
                 for (; done < c.CX(); ++done) {
                     if (ah == 0x40) {
@@ -7441,8 +7607,15 @@ static bool DispatchApi7(const std::string& name, const Import& im,
             case 0x3E: {  // 關檔
                 auto it = g_files.find(c.BX());
                 if (it != g_files.end()) {
-                    fclose(it->second);
+                    FILE* f = it->second;
                     g_files.erase(it);
+                    g_dosFiles.erase(c.BX());
+                    bool alias = false;
+                    for (auto& kv : g_files)
+                        if (kv.second == f) alias = true;
+                    for (auto& kv : g_dosFiles)
+                        if (kv.second == f) alias = true;
+                    if (!alias) fclose(f);
                 }
                 setCarry(false);
                 break;
@@ -7461,10 +7634,17 @@ static bool DispatchApi7(const std::string& name, const Import& im,
             case 0x44: {  // IOCTL：AL=0 取裝置資訊，DX bit7=1 字元裝置
                 // VB runtime 載 VBX 前檢查，檔案回 bit7=0
                 // （Chinese Solitaire MHFS200.VBX 實測）
-                if ((c.AX() & 0xFF) == 0) {
+                uint8_t sub = c.AX() & 0xFF;
+                if (sub == 0) {
                     c.DX() = 0x0000;  // 一般檔案
                     setCarry(false);
-                } else if ((c.AX() & 0xFF) == 1) {
+                } else if (sub == 1 || sub == 0x0B) {
+                    setCarry(false);
+                } else if (sub == 6 || sub == 7) {
+                    c.SetR8(0, 0xFF);  // ready / EOF
+                    setCarry(false);
+                } else if (sub == 0x0A) {
+                    c.DX() = 0;  // 非 remote
                     setCarry(false);
                 } else {
                     setCarry(true); c.AX() = 1;
@@ -7498,13 +7678,47 @@ static bool DispatchApi7(const std::string& name, const Import& im,
                                                  : path.substr(sl + 1));
                     FILE* p2 = fopen(alt.c_str(), "rb");
                     if (p2) { fclose(p2); path = alt; }
-                    else if (name.find(':') == std::string::npos)
-                        path = g_dosBaseDir + name;
+                    else {
+                        // 大小寫不敏感掃 guest 目錄（CAS31 MDB）
+                        std::string base = sl == std::string::npos
+                                               ? path
+                                               : path.substr(sl + 1);
+                        WIN32_FIND_DATAW fd{};
+                        HANDLE hh = FindFirstFileW(
+                            ToWide(g_dosBaseDir + "*").c_str(), &fd);
+                        bool foundCi = false;
+                        if (hh != INVALID_HANDLE_VALUE) {
+                            do {
+                                std::string fn = FromWide(fd.cFileName);
+                                if (_stricmp(fn.c_str(),
+                                             base.c_str()) == 0) {
+                                    path = g_dosBaseDir + fn;
+                                    foundCi = true;
+                                    break;
+                                }
+                            } while (FindNextFileW(hh, &fd));
+                            FindClose(hh);
+                        }
+                        if (!foundCi &&
+                            name.find(':') == std::string::npos)
+                            path = g_dosBaseDir + name;
+                    }
                 }
                 int al = c.AX() & 0xFF;
                 const char* mode = ah == 0x3C ? "wb+" :
-                    (al & 3) == 1 ? "ab" : (al & 3) == 2 ? "rb+" : "rb";
+                    (al & 3) == 1 ? "rb+" : (al & 3) == 2 ? "rb+" : "rb";
                 FILE* f = fopen(path.c_str(), mode);
+                if (!f && ah == 0x3C && !g_dosBaseDir.empty()) {
+                    // 建檔路徑目錄不存在（S:\E20-II\*.LDB）：
+                    // 對映 guest 目錄 basename（CAS31 Jet）
+                    std::string gp = GuestPath(name);
+                    size_t sl = gp.find_last_of('/');
+                    std::string alt = g_dosBaseDir +
+                        (sl == std::string::npos ? gp
+                                                 : gp.substr(sl + 1));
+                    f = fopen(alt.c_str(), mode);
+                    if (f) path = alt;
+                }
                 if (!f && (al & 3) == 2) f = fopen(path.c_str(), "rb");
                 Logf("[KERNEL] Dos3Call AH=%02X %s -> %s\n", ah,
                      name.c_str(), f ? "OK" : "失敗");
@@ -7522,7 +7736,9 @@ static bool DispatchApi7(const std::string& name, const Import& im,
                 auto git = g_files.find(c.BX());
                 if (!f && git != g_files.end()) f = git->second;
                 if (!f) { c.cf = true; c.AX() = 6; break; }
-                int h = ah == 0x46 ? c.CX() : g_dosNextHandle++;
+                // dup 發最低可用小號，不得覆寫既有 handle
+                // （第二十一輪 g_dosNextHandle=5 碰撞 IMA）
+                int h = ah == 0x46 ? c.CX() : GuestFile(f);
                 g_dosFiles[h] = f;
                 g_files[(uint16_t)h] = f;
                 c.AX() = (uint16_t)h; c.cf = false; break; }
@@ -7543,6 +7759,124 @@ static bool DispatchApi7(const std::string& name, const Import& im,
                 c.halted = true; c.fault = buf;
                 Logf("[KERNEL] %s\n", buf);
                 break;
+            }
+            case 0x5C:  // lock/unlock region：單行程 no-op 成功
+            case 0x68:  // commit file
+                setCarry(false); break;
+            case 0x5A: {  // 建唯一檔 DS:DX 目錄（Jet temp）
+                std::string dir = GuestPath(g_mem.ReadStr(c.DS(), c.DX()));
+                if (!dir.empty() && dir.back() != '/') dir += '/';
+                static int uniq = 0;
+                std::string path;
+                FILE* f = nullptr;
+                for (int i = 0; i < 100 && !f; ++i) {
+                    char buf[64];
+                    snprintf(buf, sizeof(buf), "W16%05d.TMP", uniq++);
+                    path = dir + buf;
+                    f = fopen(path.c_str(), "w+b");
+                    if (!f && !g_dosBaseDir.empty()) {
+                        path = g_dosBaseDir + buf;
+                        f = fopen(path.c_str(), "w+b");
+                    }
+                }
+                if (!f) { setCarry(true); c.AX() = 5; break; }
+                WriteGuestStr(c.DS(), c.DX(), path, 128);
+                c.AX() = GuestFile(f); setCarry(false); break;
+            }
+            case 0x56: {  // rename DS:DX -> ES:DI
+                std::string oldP = GuestPath(g_mem.ReadStr(c.DS(), c.DX()));
+                std::string newP = GuestPath(g_mem.ReadStr(c.ES(), c.DI()));
+                bool ok = rename(oldP.c_str(), newP.c_str()) == 0;
+                if (!ok && !g_dosBaseDir.empty()) {
+                    size_t sl = oldP.find_last_of('/');
+                    std::string ob = g_dosBaseDir +
+                        (sl == std::string::npos ? oldP
+                                                 : oldP.substr(sl + 1));
+                    sl = newP.find_last_of('/');
+                    std::string nb = g_dosBaseDir +
+                        (sl == std::string::npos ? newP
+                                                 : newP.substr(sl + 1));
+                    ok = rename(ob.c_str(), nb.c_str()) == 0;
+                }
+                setCarry(!ok);
+                if (!ok) c.AX() = 2;
+                break;
+            }
+            case 0x1A:  // set DTA DS:DX（VB Dir$，CAS31）
+                g_dtaSel = c.DS(); g_dtaOff = c.DX();
+                setCarry(false); break;
+            case 0x2F:  // get DTA ES:BX
+                c.ES() = g_dtaSel ? g_dtaSel : 0x0AB0;
+                c.BX() = g_dtaOff; setCarry(false); break;
+            case 0x19:  // 目前磁碟 C:
+                c.SetR8(0, 2); setCarry(false); break;
+            case 0x0E:  // 選磁碟，回磁碟數
+                c.SetR8(0, 26); setCarry(false); break;
+            case 0x36:  // 磁碟空間 DL=drive
+                c.AX() = 8; c.BX() = 0xFFFF; c.CX() = 512;
+                c.DX() = 0xFFFF; setCarry(false); break;
+            case 0x47:  // get cwd DS:SI（不含磁碟/前導斜線）
+                g_mem.Write8(c.DS(), c.SI(), 0);
+                c.AX() = 0x0100; setCarry(false); break;
+            case 0x43:  // 檔案屬性
+                c.CX() = 0x20; setCarry(false); break;
+            case 0x57:  // 檔案日期時間
+                c.CX() = 0; c.DX() = 0x5821; setCarry(false); break;
+            case 0x59:  // extended error：無錯誤
+                c.AX() = 0; c.BX() = 0; c.CX() = 0;
+                setCarry(false); break;
+            case 0x4E: case 0x4F: {  // find first/next DS:DX
+                static std::vector<std::pair<std::string, uint32_t>> found;
+                static size_t foundIdx = 0;
+                if (ah == 0x4E) {
+                    found.clear(); foundIdx = 0;
+                    std::string name = g_mem.ReadStr(c.DS(), c.DX());
+                    std::string pat = GuestPath(name);
+                    std::vector<std::string> cands;
+                    cands.push_back(pat);
+                    if (!g_dosBaseDir.empty()) {
+                        cands.push_back(g_dosBaseDir + pat);
+                        size_t sl = pat.find_last_of('/');
+                        if (sl != std::string::npos)
+                            cands.push_back(g_dosBaseDir +
+                                            pat.substr(sl + 1));
+                    }
+                    for (auto& cand : cands) {
+                        WIN32_FIND_DATAW fd{};
+                        HANDLE hh = FindFirstFileW(ToWide(cand).c_str(),
+                                                   &fd);
+                        if (hh == INVALID_HANDLE_VALUE) continue;
+                        do {
+                            if (fd.dwFileAttributes &
+                                FILE_ATTRIBUTE_DIRECTORY)
+                                continue;
+                            found.push_back(
+                                {FromWide(fd.cFileName),
+                                 fd.nFileSizeLow});
+                        } while (FindNextFileW(hh, &fd));
+                        FindClose(hh);
+                        if (!found.empty()) break;
+                    }
+                    Logf("[KERNEL] Dos3Call find %s -> %d 筆\n",
+                         name.c_str(), (int)found.size());
+                }
+                if (foundIdx >= found.size()) {
+                    setCarry(true); c.AX() = 18; break;
+                }
+                auto [base, sz] = found[foundIdx++];
+                uint16_t dtaSel = g_dtaSel ? g_dtaSel : 0x0AB0;
+                uint16_t dtaOff = g_dtaSel ? g_dtaOff : 0x80;
+                g_mem.Write8(dtaSel, (uint16_t)(dtaOff + 21), 0x20);
+                g_mem.Write16(dtaSel, (uint16_t)(dtaOff + 22), 0);
+                g_mem.Write16(dtaSel, (uint16_t)(dtaOff + 24), 0x5821);
+                g_mem.Write32(dtaSel, (uint16_t)(dtaOff + 26), sz);
+                for (size_t i = 0; i < base.size() && i < 12; ++i)
+                    g_mem.Write8(dtaSel, (uint16_t)(dtaOff + 30 + i),
+                                 (uint8_t)toupper(
+                                     (unsigned char)base[i]));
+                g_mem.Write8(dtaSel, (uint16_t)(dtaOff + 30 +
+                             std::min<size_t>(base.size(), 12)), 0);
+                setCarry(false); break;
             }
             default:
                 setCarry(true);
@@ -9317,11 +9651,23 @@ static bool DispatchApi7GdiMm(const std::string& name, const Import& im,
             return true;
         }
         std::string s = g_mem.ReadStr(lp >> 16, lp & 0xFFFF);
+        if (n >= 0 && n < (int)s.size()) s.resize(n);
         std::wstring w = ToWide(s);
+        // NULL brush 時 Wine GrayStringW 不繪製（MPLAYER
+        // 按鈕標籤空白，第二十二輪）-> 灰刷＋TextOut fallback
+        if (!br) br = (HBRUSH)GetStockObject(GRAY_BRUSH);
         out = GrayStringW(dc, br, nullptr, (LPARAM)w.c_str(),
-                          n < 0 ? -1 : (int)w.size(), (int16_t)a.Word(5),
+                          (int)w.size(), (int16_t)a.Word(5),
                           (int16_t)a.Word(6), (int16_t)a.Word(7),
                           (int16_t)a.Word(8));
+        if (!out) {
+            COLORREF old = SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+            int oldBk = SetBkMode(dc, TRANSPARENT);
+            out = TextOutW(dc, (int16_t)a.Word(5), (int16_t)a.Word(6),
+                           w.c_str(), (int)w.size());
+            SetTextColor(dc, old);
+            SetBkMode(dc, oldBk);
+        }
         return true;
     }
     if (name == "SetTextCharacterExtra" || name == "GetTextCharacterExtra") {
@@ -9499,8 +9845,13 @@ static bool DispatchApi7GdiMm(const std::string& name, const Import& im,
         // Win16 caps 佈局：wMid(2) wPid(2) vDriverVersion(4)
         // szPname[32]@8，之後各結構欄位（第二十一輪修正：
         // 舊版 pname@6 使 guest 比對必失敗）
-        w16(0, 0x0201);  // MM_CREATIVE
-        w16(2, 0x0004);  // wPid SB16 wave
+        // MM_CREATIVE=2；wPid 依裝置別（第二十二輪 SOUNDOLE/
+        // CTWAVE：舊 wMid=0x0201/wPid=4 比對必失敗跳無 SB）
+        w16(0, 2);
+        w16(2, name == "waveOutGetDevCaps" ? 104 :
+               name == "waveInGetDevCaps" ? 4 :
+               name == "midiOutGetDevCaps" ? 201 :
+               name == "midiInGetDevCaps" ? 202 : 401);
         w32(4, 0x00010000);  // vDriverVersion 1.0
         if (name == "waveOutGetDevCaps") {
             pname(8, "Sound Blaster 16");
@@ -9787,7 +10138,9 @@ static bool DispatchApi7GdiMm(const std::string& name, const Import& im,
             if (sel) {
                 for (int i = 0; i < std::min<int>(a.Word(2), 64); ++i)
                     g_mem.Write8(sel, (uint16_t)(off + i), 0);
-                WriteGuestStr(sel, (uint16_t)(off + 8), "Win16 Virtual Mixer", 32);
+                g_mem.Write16(sel, off, 2);       // MM_CREATIVE
+                g_mem.Write16(sel, (uint16_t)(off + 2), 409);  // SB16 mixer
+                WriteGuestStr(sel, (uint16_t)(off + 8), "Sound Blaster 16 Mixer", 32);
             }
             out = 0; return true;
         }
@@ -14675,6 +15028,10 @@ static bool RunVbFormSubset(const std::string& module) {
 static uint32_t DispatchApi(const Import& im) {
     std::string name = im.name;
     if (name.empty() && im.ordinal >= 0) name = OrdinalName(im.module, im.ordinal);
+    // by-name 大小寫變體正規化（VB GetProcAddress
+    // "GetDosEnvironment"，CAS31 第二十二輪）
+    if (_stricmp(name.c_str(), "GetDosEnvironment") == 0)
+        name = "GetDOSEnvironment";
     if (g_logApi) {
         if (im.ordinal >= 0 && im.name.empty())
             Logf("[API] %s.#%d (%s)\n", im.module.c_str(), im.ordinal,
@@ -14841,7 +15198,16 @@ static uint32_t DispatchApi(const Import& im) {
         ApiArgs a({2});
         return a.Word(0);  // wire=鎖定回 selector 近似
     }
-    if (name == "LocalFlags" || name == "IsTask" ||
+    if (name == "LocalFlags") {
+        ApiArgs a({2});
+        bool perSeg;
+        uint16_t heapSel = CurrentLocalHeap(perSeg);
+        auto key = std::make_pair(heapSel, a.Word(0));
+        if (g_localMovable.count(key))
+            return 0x0002 | (g_localLockCount[key] & 0xFF);
+        return 0;
+    }
+    if (name == "IsTask" ||
         name == "GetAppCompatFlags" || name == "GetFontAssocStatus" ||
         name == "ImpQueryIME") {
         ApiArgs a({2});
@@ -15521,9 +15887,16 @@ static uint32_t DispatchApi(const Import& im) {
         // 宿主 update region 已被驗證清空時 BeginPaint clip 為空，
         // guest RectVisible 全回 0 跳過繪製（CONTROL CPL 圖示，
         // 第二十一輪）：擴 clip 到全 client、rcPaint 同步
-        if (dc && (ps.rcPaint.right <= ps.rcPaint.left ||
+        RECT clipBox{};
+        int clipType = dc ? GetClipBox(dc, &clipBox) : NULLREGION;
+        if (dc && (clipType == NULLREGION ||
+                   ps.rcPaint.right <= ps.rcPaint.left ||
                    ps.rcPaint.bottom <= ps.rcPaint.top)) {
-            RECT rc; GetClientRect(h, &rc);
+            // rcPaint 非空但 clip 為空也要擴（CONTROL CPL
+            // RectVisible 全 0，第二十二輪）
+            RECT rc = ps.rcPaint;
+            if (rc.right <= rc.left || rc.bottom <= rc.top)
+                GetClientRect(h, &rc);
             HRGN rgn = CreateRectRgnIndirect(&rc);
             SelectClipRgn(dc, rgn);
             DeleteObject(rgn);
@@ -15691,67 +16064,121 @@ static uint32_t DispatchApi(const Import& im) {
     }
     if (name == "LocalFree") {
         ApiArgs a({2});
-        auto hit = g_localHeaps.find(g_cpu.DS());
-        if (hit != g_localHeaps.end()) {
-            auto bit = hit->second.blocks.find(a.Word(0));
-            if (bit != hit->second.blocks.end()) {
-                bit->second.used = false;
-                return 0;
-            }
+        bool perSeg;
+        uint16_t heapSel = CurrentLocalHeap(perSeg);
+        uint16_t h = a.Word(0);
+        auto key = std::make_pair(heapSel, h);
+        if (g_localMovable.count(key)) {
+            uint16_t block = LocalHandleResolve(heapSel, h);
+            if (block) FreeLocalRegion(heapSel, perSeg, block);
+            g_mem.Write16(heapSel, h, 0);
+            FreeLocalRegion(heapSel, perSeg, h);
+            g_localHandles.erase(key);
+            g_localMovable.erase(key);
+            g_localLockCount.erase(key);
+            return 0;
         }
-        auto it = g_localBlocks.find(a.Word(0));
-        if (it != g_localBlocks.end()) { it->second.used = false; return 0; }
-        return a.Word(0);
+        uint16_t off = LocalHandleResolve(heapSel, h);
+        if (LocalRegionSize(heapSel, perSeg, off)) {
+            FreeLocalRegion(heapSel, perSeg, off);
+            g_localHandles.erase(key);
+            return 0;
+        }
+        return h;
     }
-    if (name == "LocalLock") { ApiArgs a({2}); return a.Word(0); }
-    if (name == "LocalUnlock") { ApiArgs a({2}); return 0; }
+    if (name == "LocalLock") {
+        ApiArgs a({2});
+        bool perSeg;
+        uint16_t heapSel = CurrentLocalHeap(perSeg);
+        auto key = std::make_pair(heapSel, a.Word(0));
+        if (g_localMovable.count(key)) {
+            int lc = ++g_localLockCount[key];
+            g_mem.Write8(heapSel, (uint16_t)(a.Word(0) + 2),
+                         (uint8_t)std::min(lc, 255));
+        }
+        return LocalHandleResolve(heapSel, a.Word(0));
+    }
+    if (name == "LocalUnlock") {
+        ApiArgs a({2});
+        bool perSeg;
+        uint16_t heapSel = CurrentLocalHeap(perSeg);
+        auto key = std::make_pair(heapSel, a.Word(0));
+        if (g_localMovable.count(key) && g_localLockCount[key] > 0) {
+            int lc = --g_localLockCount[key];
+            g_mem.Write8(heapSel, (uint16_t)(a.Word(0) + 2),
+                         (uint8_t)std::min(lc, 255));
+            return lc > 0 ? 1 : 0;
+        }
+        return 0;
+    }
     if (name == "LocalSize") {
         ApiArgs a({2});
-        auto hit = g_localHeaps.find(g_cpu.DS());
-        if (hit != g_localHeaps.end()) {
-            auto bit = hit->second.blocks.find(a.Word(0));
-            if (bit != hit->second.blocks.end()) return bit->second.size;
-        }
-        auto it = g_localBlocks.find(a.Word(0));
-        return it == g_localBlocks.end() ? 0 : it->second.size;
+        bool perSeg;
+        uint16_t heapSel = CurrentLocalHeap(perSeg);
+        uint16_t off = LocalHandleResolve(heapSel, a.Word(0));
+        return off ? LocalRegionSize(heapSel, perSeg, off) : 0;
     }
     if (name == "LocalReAlloc") {
         ApiArgs a({2, 2, 2});
-        // per-segment heap（VB 型別表陣列）：舊碼只查主 heap，
-        // 資料沒複製就搬到清零新塊，registry 鏈成環死迴圈
-        // （第十七輪 Chinese Solitaire 根因）
-        auto hit = g_localHeaps.find(g_cpu.DS());
-        if (hit != g_localHeaps.end()) {
-            auto bit = hit->second.blocks.find(a.Word(0));
-            if (bit != hit->second.blocks.end()) {
-                if (bit->second.size >= a.Word(1)) return a.Word(0);
-                uint16_t oldSize = bit->second.size;
-                uint16_t nh = GuestLocalAlloc(a.Word(2), a.Word(1));
-                if (!nh) return 0;
-                int n = std::min<int>(oldSize, a.Word(1));
-                for (int i = 0; i < n; ++i)
-                    g_mem.Write8(g_cpu.DS(), (uint16_t)(nh + i),
-                                 g_mem.Read8(g_cpu.DS(),
-                                             (uint16_t)(a.Word(0) + i)));
-                hit->second.blocks[a.Word(0)].used = false;
-                return nh;
+        Logf("[MEM] LocalReAlloc h=%04X size=%u flags=%04X DS=%04X\n",
+             a.Word(0), a.Word(1), a.Word(2), g_cpu.DS());
+        bool perSeg;
+        uint16_t heapSel = CurrentLocalHeap(perSeg);
+        uint16_t h = a.Word(0);
+        auto key = std::make_pair(heapSel, h);
+        bool movable = g_localMovable.count(key) != 0;
+        uint16_t oldOff = LocalHandleResolve(heapSel, h);
+        uint16_t oldSize = oldOff ? LocalRegionSize(heapSel, perSeg,
+                                                    oldOff)
+                                  : 0;
+        if (oldSize >= a.Word(1) && oldOff) return h;
+        if (!oldOff && !movable && !oldSize) {
+            // 未知 handle：當新配置
+            return GuestLocalAlloc(a.Word(2), a.Word(1));
+        }
+        uint16_t nh = AllocLocalRegion(heapSel, perSeg, a.Word(1),
+                                       a.Word(2) & 0x0040);
+        if (!nh) return 0;
+        int n = std::min<int>(oldSize, a.Word(1));
+        for (int i = 0; i < n; ++i)
+            g_mem.Write8(heapSel, (uint16_t)(nh + i),
+                         g_mem.Read8(heapSel, (uint16_t)(oldOff + i)));
+        if (oldOff) FreeLocalRegion(heapSel, perSeg, oldOff);
+        if (movable) {
+            // handle 穩定，物化 word@[handle] 更新
+            g_mem.Write16(heapSel, h, nh);
+            g_localHandles[key] = nh;
+            return h;
+        }
+        if (a.Word(2) & 0x0002) {
+            // fixed -> movable 轉換：配 handle slot
+            uint16_t handle = AllocLocalRegion(heapSel, perSeg, 16, true);
+            if (handle) {
+                g_mem.Write16(heapSel, handle, nh);
+                g_localHandles[{heapSel, handle}] = nh;
+                g_localMovable.insert({heapSel, handle});
+                g_localLockCount[{heapSel, handle}] = 0;
+                g_localHandles.erase(key);
+                return handle;
             }
         }
-        auto it = g_localBlocks.find(a.Word(0));
-        if (it != g_localBlocks.end() && it->second.size >= a.Word(1))
-            return a.Word(0);
-        uint16_t nh = GuestLocalAlloc(a.Word(2), a.Word(1));
-        if (nh && it != g_localBlocks.end()) {
-            uint16_t sel = LocalHeapSel();
-            int n = std::min<int>(it->second.size, a.Word(1));
-            for (int i = 0; i < n; ++i)
-                g_mem.Write8(sel, (uint16_t)(nh + i),
-                             g_mem.Read8(sel, (uint16_t)(a.Word(0) + i)));
-            it->second.used = false;
-        }
+        g_localHandles.erase(key);
+        g_localHandles[{heapSel, nh}] = nh;
         return nh;
     }
-    if (name == "LocalHandle") { ApiArgs a({2}); return a.Word(0); }
+    if (name == "LocalHandle") {
+        ApiArgs a({2});
+        bool perSeg;
+        uint16_t heapSel = CurrentLocalHeap(perSeg);
+        for (auto& kv : g_localHandles) {
+            if (kv.first.first != heapSel) continue;
+            if (!g_localMovable.count(kv.first)) continue;
+            uint16_t sz = LocalRegionSize(heapSel, perSeg, kv.second);
+            if (a.Word(0) >= kv.second && a.Word(0) < kv.second + sz)
+                return kv.first.second;
+        }
+        return a.Word(0);
+    }
     if (name == "GetFreeSpace") { ApiArgs a({2}); return 0x00800000; }  // 8MB（明標近似）
     if (name == "GetWinFlags") { return 0x00000C25; }  // WF_PMODE|WF_CPU386|WF_ENHANCED|WF_80x87
     if (name == "GetCurrentTask") { return 0x0DEF; }
@@ -15775,7 +16202,7 @@ static uint32_t DispatchApi(const Import& im) {
                                      : strcmp(s1.c_str(), s2.c_str());
         static int cmpLog = 0;
         ++cmpLog;
-        if (cmpLog <= 30 || cmpLog % 50000 == 0) {
+        if (cmpLog <= 30 || cmpLog % 2000 == 0) {
             Logf("[STR] %s \"%s\" vs \"%s\" -> %d\n", name.c_str(),
                  s1.c_str(), s2.c_str(), r); }
         return (uint16_t)(r < 0 ? -1 : (r > 0 ? 1 : 0));
@@ -15866,6 +16293,35 @@ static uint32_t DispatchApi(const Import& im) {
                 path = guestDir + path;
             f = fopen(path.c_str(), mode);
         }
+        if (!f && mode[0] == 'r') {
+            // 絕對路徑（S:\E20-II\E20XXCFG.MDB，CAS31 設定檔
+            // 路徑）對映 guest 目錄同名檔；Win16 檔名大小寫
+            // 不敏感，宿主 Linux 需掃目錄比對
+            size_t bs = origPath.find_last_of('/');
+            std::string base = bs == std::string::npos
+                                   ? origPath
+                                   : origPath.substr(bs + 1);
+            std::string cand = guestDir + base;
+            f = fopen(cand.c_str(), mode);
+            if (f) path = cand;
+            if (!f && !guestDir.empty()) {
+                WIN32_FIND_DATAW fd{};
+                HANDLE hh = FindFirstFileW(
+                    ToWide(guestDir + "*").c_str(), &fd);
+                if (hh != INVALID_HANDLE_VALUE) {
+                    do {
+                        std::string fn = FromWide(fd.cFileName);
+                        if (_stricmp(fn.c_str(), base.c_str()) == 0) {
+                            cand = guestDir + fn;
+                            f = fopen(cand.c_str(), mode);
+                            if (f) path = cand;
+                            break;
+                        }
+                    } while (FindNextFileW(hh, &fd));
+                    FindClose(hh);
+                }
+            }
+        }
         if (!f && mode[0] == 'r' && mode[1] == '+')
             f = fopen(path.c_str(), "w+b");
         if (!f) g_lastFileFail = origPath;
@@ -15881,6 +16337,12 @@ static uint32_t DispatchApi(const Import& im) {
         if (it == g_files.end()) return 0xFFFF;
         uint16_t sel, off; a.FarPtr(1, sel, off);
         int count = a.Word(2);
+        if (name == "_lwrite" && count == 0) {
+            fflush(it->second);
+            long pos = ftell(it->second);
+            if (pos >= 0) _chsize_s(_fileno(it->second), pos);
+            return 0;
+        }
         int done = 0;
         for (int i = 0; i < count; ++i) {
             if (name == "_lread") {
@@ -17071,6 +17533,16 @@ static uint32_t DispatchApi(const Import& im) {
         lf.lfClipPrecision = (BYTE)a.Word(10);
         lf.lfQuality = (BYTE)a.Word(11);
         lf.lfPitchAndFamily = (BYTE)a.Word(12);
+        if (lf.lfCharSet == 0) {
+            std::string f0 = a.Str(13);
+            if (f0.empty() || _stricmp(f0.c_str(), "System") == 0 ||
+                _stricmp(f0.c_str(), "Fixedsys") == 0 ||
+                _stricmp(f0.c_str(), "Script") == 0 ||
+                _stricmp(f0.c_str(), "MS Sans Serif") == 0 ||
+                _stricmp(f0.c_str(), "Helv") == 0 ||
+                _stricmp(f0.c_str(), "Small Fonts") == 0)
+                lf.lfCharSet = 136;
+        }
         std::wstring face = MapFontFace(ToWide(a.Str(13)), lf.lfCharSet);
         wcsncpy(lf.lfFaceName, face.c_str(), LF_FACESIZE - 1);
         return GuestGdiObj(CreateFontIndirectW(&lf));
@@ -18037,6 +18509,24 @@ static uint32_t DispatchApi(const Import& im) {
                        it->second->wndProcOff;
             else
                 prev = SystemProcThunk("USER", "", 107);
+        }
+        if (index >= 0) {
+            auto& extra = g_windowExtra[h];
+            if ((int)extra.size() < index + 4) extra.resize(index + 4, 0);
+            uint32_t cur = extra[index] | (extra[index + 1] << 8) |
+                           (isLong ? ((uint32_t)extra[index + 2] << 16) |
+                                         ((uint32_t)extra[index + 3] << 24)
+                                   : 0);
+            if (!isSet) return cur;
+            uint32_t value = isLong ? a.Dword(2) : a.Word(2);
+            extra[index] = value & 0xFF;
+            extra[index + 1] = (value >> 8) & 0xFF;
+            if (isLong) {
+                extra[index + 2] = (value >> 16) & 0xFF;
+                extra[index + 3] = (value >> 24) & 0xFF;
+            }
+            g_windowLongs[h][index] = value;
+            return cur;
         }
         if (!isSet) {
             if (g_windowLongs[h].count(index)) return prev;
@@ -20038,7 +20528,13 @@ static uint32_t DispatchApi(const Import& im) {
             Logf("[MEM] LocalInit heap 移至資料尾 next=%04X limit=%04X\n",
                  heap.next, heap.limit);
         }
-        g_localHeaps[seg] = heap;
+        // 同段重複 LocalInit 不重置活 heap（第二十二輪：
+        // 重置 blocks/next 重新配置同 offset 覆寫活資料）
+        auto exist = g_localHeaps.find(seg);
+        if (exist == g_localHeaps.end() || exist->second.blocks.empty())
+            g_localHeaps[seg] = heap;
+        else
+            Logf("[MEM] LocalInit seg=%04X 已有活 heap，保留\n", seg);
         Logf("[MEM] LocalInit seg=%04X start=%04X end=%04X\n",
              seg, a.Word(1), a.Word(2));
         return 1;
@@ -20700,6 +21196,16 @@ static int SelfTest() {
         check(lh != 0, "LocalAlloc");
         g_mem.Write8(0x4000, lh, 'L');
         check(g_mem.Read8(0x4000, lh) == 'L', "LocalAlloc guest read/write");
+        // movable handle 物化：word@[handle]=block offset
+        uint16_t mh = GuestLocalAlloc(0x0042, 51);
+        uint16_t mblock = mh ? g_mem.Read16(0x4000, mh) : 0;
+        check(mh != 0 && mblock != 0 && mblock != mh,
+              "LocalAlloc movable handle materialized");
+        if (mblock) {
+            g_mem.Write8(0x4000, mblock, 'M');
+            check(g_mem.Read8(0x4000, g_mem.Read16(0x4000, mh)) == 'M',
+                  "movable deref write/read");
+        }
     }
     // --- 第二輪：資源表解析 ---
     {
@@ -22330,6 +22836,29 @@ int main(int argc, char** argv) {
     g_localHeapNext = (uint16_t)((g_ne.autoDataMinAlloc + 15) & ~15);
     if (g_ne.selfLoad)
         g_localHeapNext = (uint16_t)std::max<int>(g_localHeapNext, 0x2400);
+    // VB 程式（第二十二輪 CAS31 根因）：THUNRTMAIN 把
+    // VBRUN per-instance 模板複製到 app DGROUP 0x0000、
+    // 清零到 0x232E，SS:[0020] 是 VB API dispatch far
+    // pointer。CAS31 minAlloc=2，heap 起點 0x0010 使
+    // LocalAlloc 緩衝落入模板區，GetModuleFileName 路徑
+    // 字串覆寫 SS:[0020]，VBX 呼叫 VBVersion 跳進 ASCII。
+    // VB 程式 heap floor 抬到 0x2400（Chinese Solitaire
+    // self-load floor 同值、已驗證可過 VBX）。
+    {
+        bool isVbApp = false;
+        for (auto& dll : g_dlls)
+            if (UpperStr(dll->moduleName).rfind("VBRUN", 0) == 0)
+                isVbApp = true;
+        for (auto& im : g_ne.imports)
+            if (UpperStr(im.module).rfind("VBRUN", 0) == 0)
+                isVbApp = true;
+        if (isVbApp) {
+            g_localHeapNext =
+                (uint16_t)std::max<int>(g_localHeapNext, 0x2400);
+            Logf("[HEAP] VB 程式 local heap 起點抬到 %04X\n",
+                 g_localHeapNext);
+        }
+    }
     // 第二十輪：DGROUP 佈局依 NE header（data|heap|stack），
     // 第十九輪固定 SP=0xBFFE/heap 上限 0xA000 使 Leonardo
     // （minAlloc 0xB590）首次 LocalAlloc 失敗、Chinese
