@@ -190,19 +190,46 @@ static std::string g_dosBaseDir;  // guest exe 目錄（相對路徑基準）
 static std::string g_lastFileFail;  // 最近開啟失敗檔案（停機診斷用）
 static uint16_t g_dtaSel = 0, g_dtaOff = 0x80;
 
-// ANSI（Big5/CP950）轉寬字元
+// ANSI（Big5/CP950）轉寬字元；混排西文高位元組（如 CP1252
+// © 0xA9）逐段解碼：合法 Big5 雙位元組走 950，其餘單字走
+// CP1252，避免整組變 ? 吃掉後字（CTWAVE Copyright，第二十三輪）
 static std::wstring ToWide(const std::string& s) {
     if (s.empty()) return L"";
-    int n = MultiByteToWideChar(950, 0, s.data(), (int)s.size(), nullptr, 0);
-    if (n <= 0) {
-        n = MultiByteToWideChar(CP_ACP, 0, s.data(), (int)s.size(), nullptr, 0);
-        std::wstring w(n, 0);
-        MultiByteToWideChar(CP_ACP, 0, s.data(), (int)s.size(), w.data(), n);
-        return w;
+    std::wstring out;
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t j = i;
+        while (j < s.size()) {
+            uint8_t b = (uint8_t)s[j];
+            if (b < 0x80) { ++j; continue; }
+            if (j + 1 < s.size()) {
+                uint8_t t = (uint8_t)s[j + 1];
+                if ((t >= 0x40 && t <= 0x7E) || (t >= 0xA1 && t <= 0xFE)) {
+                    j += 2;
+                    continue;
+                }
+            }
+            break;
+        }
+        if (j > i) {
+            int n = MultiByteToWideChar(950, 0, s.data() + i,
+                                        (int)(j - i), nullptr, 0);
+            if (n > 0) {
+                std::wstring w(n, 0);
+                MultiByteToWideChar(950, 0, s.data() + i, (int)(j - i),
+                                    w.data(), n);
+                out += w;
+            }
+            i = j;
+        }
+        if (i < s.size()) {
+            wchar_t wc = 0;
+            MultiByteToWideChar(1252, 0, s.data() + i, 1, &wc, 1);
+            out += wc ? wc : L'?';
+            ++i;
+        }
     }
-    std::wstring w(n, 0);
-    MultiByteToWideChar(950, 0, s.data(), (int)s.size(), w.data(), n);
-    return w;
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -1595,6 +1622,22 @@ static void CpuStep(Cpu& c) {
             case 0x1686:  // 目前 VM id
                 c.BX() = 1; return;
             case 0x1689:  // idle 通知
+                return;
+            case 0x1500:  // MSCDEX 安裝檢查：虛擬 CD 光碟機 1 台（D:）
+                c.BX() = 1; c.CX() = 3; return;
+            case 0x150B:  // MSCDEX 光碟機檢查（磁碟機號在 BX 或 CX，
+                // CT 程式實測 BX=1、CX=磁碟機號逐一掃）
+                c.AX() = (c.BX() == 3 || c.CX() == 3) ? 0xFFFF : 0;
+                return;
+            case 0x1684:  // 取 VxD 入口 ES:DI（BX=裝置 id）
+                // 虛擬 Sound Blaster VxD（id 292D，與虛擬音效
+                // 裝置 caps 同一台虛擬裝置，明標無聲）：回 stub
+                // 入口，呼叫回成功。其他 VxD 回 0:0 表示未安裝。
+                if (c.BX() == 0x292D) {
+                    c.ES() = SEL_THUNK; c.DI() = 0xFF00;
+                } else {
+                    c.ES() = 0; c.DI() = 0;
+                }
                 return;
             case 0x1700:  // WinOldAp clipboard 安裝檢查
                 c.SetR8(0, 0); return;
@@ -3032,6 +3075,9 @@ struct GuestClass {
     int16_t cbClsExtra = 0, cbWndExtra = 0;  // 第十六輪 VB 控制項
 };
 static std::set<HWND> g_needErase;  // erase 未處理，BeginPaint 報 fErase
+static std::set<HDC> g_paintGetDc;  // BeginPaint 改用 GetDC 的 DC（EndPaint 改 ReleaseDC）
+static std::map<HDC, POINT> g_drawDcOffset;  // DRAWITEM 離屏 DC viewport offset（對 guest 隱藏）
+static bool g_ctl3dAuto = false;  // CTL3D AutoSubclass 已註冊（static 透明底）
 static std::map<std::wstring, GuestClass> g_classes;
 static std::map<uint16_t, HICON> g_icons;  // guest HICON（提前宣告供 frame 繪製）
 static std::map<HWND, GuestClass*> g_windowClass;
@@ -4613,7 +4659,11 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
     }
     auto oit = g_wndProcOverride.find(hwnd);
-    if (oit != g_wndProcOverride.end() && !isDialog) {
+    if (oit != g_wndProcOverride.end()) {
+        // 對話框被 SetWindowLong(GWL_WNDPROC) 子類化時訊息也要
+        // 送新 proc（MFC CDialog 以 AfxWndProc 取代 AfxDlgProc，
+        // DRAWITEM/PAINT/ERASEBKGND 全靠它；舊碼排除 dialog，
+        // CTMIDI/CTWAV/REMOTE 灰條，第二十三輪）
         procSel = oit->second.first;
         procOff = oit->second.second;
     }
@@ -4665,7 +4715,8 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }, (LPARAM)&defId);
         return MAKELONG(defId, 0x534B);
     }
-    if (isDialog && msg == WM_ERASEBKGND) {
+    if (isDialog && msg == WM_ERASEBKGND &&
+        !g_wndProcOverride.count(hwnd)) {
         RECT rc; GetClientRect(hwnd, &rc);
         HBRUSH br = CreateSolidBrush(RGB(192, 192, 192));
         FillRect((HDC)wp, &rc, br);
@@ -4705,6 +4756,15 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // 其餘 dialog face 灰
         bool white = msg == WM_CTLCOLOREDIT ||
                      msg == WM_CTLCOLORLISTBOX;
+        if (g_ctl3dAuto && msg == WM_CTLCOLORSTATIC) {
+            // CTL3D 子類化 static 底色：透明 hollow 實測變黑條
+            // （底層未重繪），改白底（CTWAVE splash 白底；
+            // 一般 dialog face 灰底會有白塊，明標取捨）
+            SetBkColor((HDC)wp, RGB(255, 255, 255));
+            SetTextColor((HDC)wp, RGB(0, 0, 0));
+            static HBRUSH whiteBr = CreateSolidBrush(RGB(255, 255, 255));
+            return (LRESULT)whiteBr;
+        }
         SetBkColor((HDC)wp, white ? RGB(255, 255, 255)
                                   : RGB(192, 192, 192));
         SetTextColor((HDC)wp, RGB(0, 0, 0));
@@ -4758,6 +4818,7 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         BitBlt(drawMemDc, 0, 0, 640, 640, drawParentDc,
                                drawBtnPt.x - 160, drawBtnPt.y - 160, SRCCOPY);
                         SetViewportOrgEx(drawMemDc, 160, 160, nullptr);
+                        g_drawDcOffset[drawMemDc] = {160, 160};
                         guestDrawDc = drawMemDc;
                     }
                 }
@@ -4805,6 +4866,7 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                        SRCCOPY);
             SelectObject(drawMemDc, drawOldBmp);
             DeleteObject(drawBmp);
+            g_drawDcOffset.erase(drawMemDc);
             DeleteDC(drawMemDc);
         }
         if (drawParentDc) ReleaseDC(drawParent, drawParentDc);
@@ -6062,6 +6124,10 @@ static uint32_t GuestSendMessage(HWND hwnd, uint16_t msg, uint16_t wp,
     // 不可經宿主 SendMessageW 讓 HostWndProc 把 guest 指標
     // 當宿主結構解參照（第十九輪 CONTROL WM_DRAWITEM crash）。
     // WM_SETTEXT/GETTEXT 例外：宿主視窗文字需同步。
+    if (g_controlId.count(hwnd) && msg == WM_SETFONT)
+        return SendMessageW(hwnd, msg, (WPARAM)HostGdiObj(wp), lp) != 0;
+    if (g_controlId.count(hwnd) && msg == WM_GETFONT)
+        return GuestGdiObj((HGDIOBJ)SendMessageW(hwnd, msg, 0, 0));
     if (msg != WM_SETTEXT && msg != WM_GETTEXT &&
         msg != WM_GETTEXTLENGTH) {
         uint16_t pSel = 0, pOff = 0;
@@ -6074,10 +6140,12 @@ static uint32_t GuestSendMessage(HWND hwnd, uint16_t msg, uint16_t wp,
                 pSel = wit->second->wndProcSel;
                 pOff = wit->second->wndProcOff;
             }
-            auto oit = g_wndProcOverride.find(hwnd);
-            if (oit != g_wndProcOverride.end()) {
-                pSel = oit->second.first; pOff = oit->second.second;
-            }
+        }
+        // 子類化 override 優先（含對話框，MFC AfxWndProc，
+        // 第二十三輪 CT 灰條）
+        auto oit = g_wndProcOverride.find(hwnd);
+        if (oit != g_wndProcOverride.end() && oit->second.first) {
+            pSel = oit->second.first; pOff = oit->second.second;
         }
         if (pSel) {
             Logf("[SEND] guest->guest hwnd=%04X msg=%04X wp=%04X "
@@ -7005,8 +7073,32 @@ static void LogFont16ToWide(uint16_t sel, uint16_t off, LOGFONTW& lf) {
          _stricmp(face.c_str(), "Script") == 0 ||
          face.empty()))
         lf.lfCharSet = 136;
-    Logf("[GDI] CreateFont face=%s charset=%u h=%ld -> %ls\n",
-         face.c_str(), lf.lfCharSet, lf.lfHeight, wface.c_str());
+    // lfWidth 過小（guest 以 stock 字型 tmAveCharWidth 推算，
+    // Wine 回異常小值）會把 CJK 字形壓成直條（PACKAGER 標籤，
+    // 第二十三輪）：小於字高一半視為未指定，交字型匹配
+    if (lf.lfWidth > 0 && lf.lfHeight != 0 &&
+        (lf.lfWidth * 2 < std::abs((int)lf.lfHeight) ||
+         lf.lfWidth > std::abs((int)lf.lfHeight) * 2))
+        lf.lfWidth = 0;  // 含垃圾值 3193（PACKAGER）
+    // guest 未初始化 LOGFONT 欄位淨化（PACKAGER lfWidth=3193
+    // 同源）：escapement/orientation 只接受 0/900/1800/2700，
+    // weight 0..1000，布林欄只接受 0/1
+    auto okAngle = [](LONG a) {
+        return a == 0 || a == 900 || a == 1800 || a == 2700 ||
+               a == -900 || a == -1800 || a == -2700;
+    };
+    if (!okAngle(lf.lfEscapement)) lf.lfEscapement = 0;
+    if (!okAngle(lf.lfOrientation)) lf.lfOrientation = 0;
+    if (lf.lfWeight < 100 || lf.lfWeight > 1000)
+        lf.lfWeight = 400;  // 含 wt=4 髮絲字（PACKAGER）
+    if (lf.lfItalic > 1) lf.lfItalic = 0;
+    if (lf.lfUnderline > 1) lf.lfUnderline = 0;
+    if (lf.lfStrikeOut > 1) lf.lfStrikeOut = 0;
+    Logf("[GDI] CreateFont face=%s charset=%u h=%ld w=%ld esc=%ld "
+         "wt=%ld it=%u ul=%u -> %ls\n",
+         face.c_str(), lf.lfCharSet, lf.lfHeight, lf.lfWidth,
+         lf.lfEscapement, lf.lfWeight, lf.lfItalic, lf.lfUnderline,
+         wface.c_str());
 }
 static void WideToLogFont16(const LOGFONTW& lf, uint16_t sel, uint16_t off) {
     g_mem.Write16(sel, off, (uint16_t)lf.lfHeight);
@@ -10292,9 +10384,57 @@ static bool DispatchApi7GdiMm(const std::string& name, const Import& im,
         Logf("[MCI] mciSendCommand id=%u msg=%u flags=%08X\n",
              devId, msg, flags);
         static std::set<uint16_t> virtualDevs;
+        static std::map<uint16_t, uint32_t> virtualTimeFmt;  // 預設 MSF=2
         static uint16_t nextVirtual = 0x4D01;
         if (virtualDevs.count(devId)) {
-            if (msg == MCI_CLOSE) virtualDevs.erase(devId);
+            if (msg == MCI_CLOSE) {
+                virtualDevs.erase(devId);
+                virtualTimeFmt.erase(devId);
+            }
+            if (pSel && msg == MCI_SET && (flags & MCI_SET_TIME_FORMAT)) {
+                virtualTimeFmt[devId] =
+                    g_mem.Read32(pSel, (uint16_t)(pOff + 8));
+                Logf("[MCI] SET time format=%u\n", virtualTimeFmt[devId]);
+            }
+            // 虛擬裝置狀態填值（無聲明標）：STATUS dwReturn 在
+            // parms+4，item 在 parms+8（MCI_STATUS_PARMS16）
+            if (pSel && msg == MCI_STATUS) {
+                uint32_t item = g_mem.Read32(pSel, (uint16_t)(pOff + 8));
+                uint32_t val = 0;
+                switch (item) {
+                    case MCI_STATUS_NUMBER_OF_TRACKS: val = 1; break;
+                    case MCI_STATUS_LENGTH: {
+                        uint32_t fmt = virtualTimeFmt.count(devId)
+                                           ? virtualTimeFmt[devId] : 2;
+                        // 3 分鐘，依目前時間格式（預設 MSF）
+                        val = fmt == 10 ? (1u | (3u << 8))       // TMSF
+                              : fmt == 0 ? 180000u               // ms
+                              : fmt == 3 ? 13500u                // frames
+                                         : 3u;                   // MSF 3:00
+                        break;
+                    }
+                    case MCI_STATUS_POSITION: {
+                        uint32_t fmt = virtualTimeFmt.count(devId)
+                                           ? virtualTimeFmt[devId] : 2;
+                        val = fmt == 10 ? 1u : 0u;
+                        break;
+                    }
+                    case MCI_STATUS_MODE: val = MCI_MODE_STOP; break;
+                    case MCI_STATUS_MEDIA_PRESENT: val = 1; break;
+                    case MCI_STATUS_READY: val = 1; break;
+                    case MCI_STATUS_CURRENT_TRACK: val = 1; break;
+                    default: val = 0; break;
+                }
+                g_mem.Write32(pSel, (uint16_t)(pOff + 4), val);
+                Logf("[MCI] STATUS item=%u track=%u -> %08X\n", item,
+                     g_mem.Read32(pSel, (uint16_t)(pOff + 12)), val);
+            }
+            if (pSel && msg == MCI_GETDEVCAPS) {
+                uint32_t item = g_mem.Read32(pSel, (uint16_t)(pOff + 8));
+                uint32_t val = item == MCI_GETDEVCAPS_DEVICE_TYPE
+                                   ? MCI_DEVTYPE_CD_AUDIO : 1;
+                g_mem.Write32(pSel, (uint16_t)(pOff + 4), val);
+            }
             out = 0;  // 虛擬 MCI 裝置（無聲明標）
             return true;
         }
@@ -10310,6 +10450,9 @@ static bool DispatchApi7GdiMm(const std::string& name, const Import& im,
                 return s2 ? g_mem.ReadStr(s2, o2) : std::string();
             };
             std::string devType = readFarStr(8);
+            if (flags & 0x1000)  // MCI_OPEN_TYPE_ID：低位元組為型別 id
+                devType = "typeid:" + std::to_string(
+                    g_mem.Read16(pSel, (uint16_t)(pOff + 8)));
             std::string elem = readFarStr(12);
             std::string alias = readFarStr(16);
             Logf("[MCI] OPEN type=%s elem=%s alias=%s\n",
@@ -14635,7 +14778,7 @@ static bool DispatchApi8SockTool(const std::string& name, const Import& im,
 //   控制項：FF <len> name FF 01 <idx16> 02 <L16><T16><W16><H16>
 //   選單：13 FF 03 <len> caption（07 FF FF=頂層子選單，FF 01=葉項目）
 // ---------------------------------------------------------------------------
-struct VbControl { std::string name; int x, y, w, h; };
+struct VbControl { std::string name; int x, y, w, h; std::string text; };
 struct VbMenuItem {
     std::string text;
     bool top = false;    // 頂層
@@ -14785,6 +14928,34 @@ static bool ParseVbForm(const std::vector<uint8_t>& d, VbForm& f) {
             }
         }
     }
+    // intrinsic 控制項（第二十三輪，Russpad/DUCKHUNT 原始 bytes
+    // 對照）：Label/Button 記錄 type(01/04) 04 FF 00 len caption
+    // 02 idx16 tag(05=Label/04=Button) rect int16 twips x4；
+    // 類別名不以字串存於檔案，舊 FF 名稱掃描原理上找不到。
+    for (size_t i = 2; i + 16 < d.size(); ++i) {
+        if (d[i] != 0xFF || d[i + 1] != 0x00) continue;
+        if (d[i - 1] != 0x04) continue;
+        int type = d[i - 2];
+        if (type != 0x01 && type != 0x04) continue;
+        int len = d[i + 2];
+        if (len < 1 || len > 40 || i + 3 + len + 12 > d.size()) continue;
+        if (!VbPrintable(&d[i + 3], len)) continue;
+        size_t q = i + 3 + len;
+        if (d[q] != 0x02) continue;
+        int tag = d[q + 3];
+        if (tag != 0x04 && tag != 0x05) continue;
+        int x = (int16_t)Rd16(d, q + 4), y = (int16_t)Rd16(d, q + 6);
+        int w = (int16_t)Rd16(d, q + 8), h = (int16_t)Rd16(d, q + 10);
+        if (x < 0 || x >= 20000 || y < 0 || y >= 20000 ||
+            w < 100 || w >= 12000 || h < 100 || h >= 8000) continue;
+        VbControl c{type == 0x01 ? "Label" : "CommandButton",
+                    x / 15, y / 15, w / 15, h / 15,
+                    std::string((const char*)&d[i + 3], len)};
+        bool dup = false;
+        for (auto& e : f.controls)
+            if (e.x == c.x && e.y == c.y && e.text == c.text) dup = true;
+        if (!dup) f.controls.push_back(c);
+    }
     // 標籤文字：FF 00 len text（排除 caption 本身與檔名）
     for (size_t i = 128; i + 4 < d.size(); ++i) {
         if (d[i] != 0xFF || d[i + 1] != 0x00) continue;
@@ -14824,6 +14995,12 @@ static LRESULT CALLBACK VbFormWndProc(HWND hwnd, UINT msg, WPARAM wp,
         for (size_t i = 0; i < g_vbForm.controls.size(); ++i) {
             auto& c = g_vbForm.controls[i];
             RoundRect(dc, c.x, c.y, c.x + c.w, c.y + c.h, 8, 8);
+            if (!c.text.empty()) {
+                RECT tr{c.x + 2, c.y + 2, c.x + c.w - 2, c.y + c.h - 2};
+                std::wstring wt = ToWide(c.text);
+                DrawTextW(dc, wt.c_str(), -1, &tr,
+                          DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            }
             if ((int)i == g_vbSelected) {
                 HPEN red = CreatePen(PS_SOLID, 3, RGB(255, 0, 0));
                 HGDIOBJ op = SelectObject(dc, red);
@@ -15183,6 +15360,9 @@ static uint32_t DispatchApi(const Import& im) {
     // CTL3D 攔截子集：註冊/子類化回 TRUE，控制項維持標準外觀
     // by-name import 常為全大寫（CTL3DREGISTER），大小寫不敏感比對
     if (UpperStr(name).rfind("CTL3D", 0) == 0) {
+        if (UpperStr(name).find("AUTOSUBCLASS") != std::string::npos ||
+            UpperStr(name) == "CTL3DREGISTER")
+            g_ctl3dAuto = true;
         Logf("[CTL3D] %s 攔截回 1\n", name.c_str());
         return UpperStr(name) == "CTL3DGETVER" ? 0x0200 : 1;
     }
@@ -15758,7 +15938,22 @@ static uint32_t DispatchApi(const Import& im) {
     if (name == "PostMessage") {
         ApiArgs a({2, 2, 2, 4});
         HWND h = HostHwnd(a.Word(0));
-        return h ? PostMessageW(h, a.Word(1), a.Word(2), (LPARAM)a.Dword(3)) : 0;
+        if (!h) return 0;
+        WPARAM wp = a.Word(2);
+        // WM_SETFONT：guest font handle 換宿主 HFONT，否則控制項
+        // 存入無效字型、CJK 全變直條（PACKAGER，第二十三輪）；
+        // guest 視窗保留原值讓 guest proc 收到 guest handle
+        if (a.Word(1) == WM_SETFONT && g_controlId.count(h)) {
+            wp = (WPARAM)HostGdiObj(a.Word(2));
+            Logf("[SETFONT] guest=%04X host=%p type=%d\n", a.Word(2),
+                 (void*)wp, wp ? (int)GetObjectType((HGDIOBJ)wp) : -1);
+        }
+        if (a.Word(1) == WM_SETTEXT && g_controlId.count(h)) {
+            uint16_t sSel, sOff; a.FarPtr(3, sSel, sOff);
+            std::wstring t = ToWide(g_mem.ReadStr(sSel, sOff));
+            return SendMessageW(h, WM_SETTEXT, 0, (LPARAM)t.c_str()) != 0;
+        }
+        return PostMessageW(h, a.Word(1), wp, (LPARAM)a.Dword(3));
     }
     if (name == "SendMessage") {
         ApiArgs a({2, 2, 2, 4});
@@ -15770,6 +15965,14 @@ static uint32_t DispatchApi(const Import& im) {
         ApiArgs a({2, 2, 2, 4});
         HWND h = HostHwnd(a.Word(0));
         if (!h) return 0;
+        if (a.Word(1) == WM_SETREDRAW) {
+            // Wine DefWindowProc 處理 WM_SETREDRAW(0) 切掉
+            // WS_VISIBLE 後 visible region 不恢復，之後 clip
+            // 全空（CONTROL CPL 圖示，第二十三輪）：不轉宿主，
+            // 恢復時失效重繪即可（真 Win3.1 語意）
+            if (a.Word(2)) InvalidateRect(h, nullptr, TRUE);
+            return 0;
+        }
         if (PaintIconicDefault(h, a.Word(1))) return 0;
         // SC_* 預設處理轉 frame（child 宿主 DefWindowProc 無效）
         if (a.Word(1) == WM_SYSCOMMAND) {
@@ -15882,7 +16085,23 @@ static uint32_t DispatchApi(const Import& im) {
         HWND h = HostHwnd(a.Word(0));
         uint16_t sel, off; a.FarPtr(1, sel, off);
         PAINTSTRUCT ps{};
-        HDC dc = h ? BeginPaint(h, &ps) : nullptr;
+        // 宿主 update region 已被驗證清空時，host BeginPaint 的
+        // clip 會被交集為空，SelectClipRgn 擴不回來，guest
+        // RectVisible 全回 0 跳過繪製（CONTROL CPL 圖示，
+        // 第二十三輪實測）：改 GetDC + ValidateRect，rcPaint
+        // 報全 client，EndPaint 改 ReleaseDC。
+        RECT upd{};
+        bool updEmpty = h && !GetUpdateRect(h, &upd, FALSE);
+        HDC dc = nullptr;
+        if (h && updEmpty) {
+            dc = GetDC(h);
+            ps.hdc = dc;
+            GetClientRect(h, &ps.rcPaint);
+            ValidateRect(h, nullptr);
+            if (dc) g_paintGetDc.insert(dc);
+        } else {
+            dc = h ? BeginPaint(h, &ps) : nullptr;
+        }
         if (h) g_paintValidated[h] = true;
         // 宿主 update region 已被驗證清空時 BeginPaint clip 為空，
         // guest RectVisible 全回 0 跳過繪製（CONTROL CPL 圖示，
@@ -15932,7 +16151,12 @@ static uint32_t DispatchApi(const Import& im) {
             // 清 DC 選取物件表：宿主 HDC 回收重用會拿到 stale
             // guest handle，guest 還原錯誤 pen/brush（Wintris 邊框）
             g_selectedGdi.erase((*g_paintMapPtr)[guestDc].hdc);
-            EndPaint(h, &(*g_paintMapPtr)[guestDc]);
+            if (g_paintGetDc.count((*g_paintMapPtr)[guestDc].hdc)) {
+                ReleaseDC(h, (*g_paintMapPtr)[guestDc].hdc);
+                g_paintGetDc.erase((*g_paintMapPtr)[guestDc].hdc);
+            } else {
+                EndPaint(h, &(*g_paintMapPtr)[guestDc]);
+            }
             g_paintMapPtr->erase(guestDc);
         }
         g_hdcMap.erase(guestDc);
@@ -17455,6 +17679,9 @@ static uint32_t DispatchApi(const Import& im) {
         // DT_LEFT/CENTER/RIGHT、DT_WORDBREAK、DT_CALCRECT、DT_SINGLELINE
         std::wstring wtext = ToWide(text);
         uint16_t format = a.Word(4);
+        Logf("[GDI] DrawText \"%ls\" rc=%ld,%ld-%ld,%ld fmt=%04X\n",
+             wtext.c_str(), rc.left, rc.top, rc.right, rc.bottom,
+             format);
         HFONT tempFont = DcHasGuestFont(dc) ? nullptr : DefaultTcFont();
         HGDIOBJ oldFont = tempFont ? SelectObject(dc, tempFont) : nullptr;
         auto restoreFont = [&]() {
@@ -17543,6 +17770,10 @@ static uint32_t DispatchApi(const Import& im) {
                 _stricmp(f0.c_str(), "Small Fonts") == 0)
                 lf.lfCharSet = 136;
         }
+        if (lf.lfWidth > 0 && lf.lfHeight != 0 &&
+            (lf.lfWidth * 2 < std::abs((int)lf.lfHeight) ||
+             lf.lfWidth > std::abs((int)lf.lfHeight) * 2))
+            lf.lfWidth = 0;
         std::wstring face = MapFontFace(ToWide(a.Str(13)), lf.lfCharSet);
         wcsncpy(lf.lfFaceName, face.c_str(), LF_FACESIZE - 1);
         return GuestGdiObj(CreateFontIndirectW(&lf));
@@ -20238,8 +20469,16 @@ static uint32_t DispatchApi(const Import& im) {
             pts[i].y =
                 (int16_t)g_mem.Read16(sel, (uint16_t)(off + i * 4 + 2));
         }
+        // DRAWITEM 離屏 DC 的 viewport offset 對 guest 隱藏，
+        // 否則 DPtoLP 把 bitmap 尺寸算成負值（CTWAVE splash
+        // 灰塊，第二十三輪）
+        auto oit = g_drawDcOffset.find(dc);
+        if (oit != g_drawDcOffset.end())
+            SetViewportOrgEx(dc, 0, 0, nullptr);
         BOOL r = name == "DPtoLP" ? DPtoLP(dc, pts.data(), count)
                                   : LPtoDP(dc, pts.data(), count);
+        if (oit != g_drawDcOffset.end())
+            SetViewportOrgEx(dc, oit->second.x, oit->second.y, nullptr);
         for (int i = 0; i < count; ++i) {
             g_mem.Write16(sel, (uint16_t)(off + i * 4), (uint16_t)pts[i].x);
             g_mem.Write16(sel, (uint16_t)(off + i * 4 + 2),
@@ -20256,7 +20495,13 @@ static uint32_t DispatchApi(const Import& im) {
         SIZE sz{}; POINT pt{}; BOOL ok;
         if (name == "GetViewportExtEx") { ok = GetViewportExtEx(dc, &sz); pt = {sz.cx, sz.cy}; }
         else if (name == "GetWindowExtEx") { ok = GetWindowExtEx(dc, &sz); pt = {sz.cx, sz.cy}; }
-        else if (name == "GetViewportOrgEx") ok = GetViewportOrgEx(dc, &pt);
+        else if (name == "GetViewportOrgEx") {
+            ok = GetViewportOrgEx(dc, &pt);
+            auto oit = g_drawDcOffset.find(dc);
+            if (ok && oit != g_drawDcOffset.end()) {
+                pt.x -= oit->second.x; pt.y -= oit->second.y;
+            }
+        }
         else ok = GetWindowOrgEx(dc, &pt);
         if (ok && sel) {
             g_mem.Write16(sel, off, (uint16_t)pt.x);
@@ -20281,6 +20526,10 @@ static uint32_t DispatchApi(const Import& im) {
         }
         if (name == "GetViewportOrg") {
             ok = GetViewportOrgEx(dc, &pt);
+            auto oit = g_drawDcOffset.find(dc);
+            if (ok && oit != g_drawDcOffset.end()) {
+                pt.x -= oit->second.x; pt.y -= oit->second.y;
+            }
             return ok ? MAKELONG((uint16_t)pt.x, (uint16_t)pt.y) : 0;
         }
         ok = GetWindowOrgEx(dc, &pt);
@@ -21092,6 +21341,28 @@ bool StepWithThunk() {
     if (c.halted) return false;
     if (c.CS() == SEL_SENTINEL) return false;
     if (c.CS() == SEL_THUNK) {
+        if (c.ip == 0xFF00) {
+            // 虛擬 VxD 入口（INT2F AX=1684 回傳）：AX=功能號，
+            // 參數在 stack 由呼叫端清，far ret 回成功 0
+            Logf("[DOS] VxD call AX=%04X BX=%04X CX=%04X DX=%04X\n",
+                 c.AX(), c.BX(), c.CX(), c.DX());
+            uint16_t retIp = g_mem.Read16(c.SS(), c.SP());
+            uint16_t retCs = g_mem.Read16(c.SS(), (uint16_t)(c.SP() + 2));
+            c.SP() += 4;
+            c.CS() = retCs;
+            c.ip = retIp;
+            // SB VxD 功能號在 DX（靜態查證）：0 版本、1 acquire、
+            // 2 release、3 取設定（DX=base port）、8 電源狀態
+            c.cf = false;
+            switch (c.DX()) {
+                case 0: c.AX() = 0x0117; break;
+                case 3: c.DX() = 0x220; c.AX() = 0x220; break;
+                case 8: c.AX() = 1; break;
+                case 0xD: c.BX() = 0; c.CX() = 0; c.AX() = 0; break;
+                default: c.AX() = 0; break;
+            }
+            return !c.halted;
+        }
         auto it = g_thunkMap.find(c.ip);
         if (it == g_thunkMap.end()) {
             c.Fault("未知 thunk", c.ip, 0);
