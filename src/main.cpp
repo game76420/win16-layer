@@ -38,7 +38,8 @@ static void Logf(const char* fmt, ...) {
     // 批次 flush，重要行立即 flush。
     static int pending = 0;
     if (++pending >= 128 || strstr(buf, "未實作") ||
-        strstr(buf, "停機") || strstr(buf, "MessageBox")) {
+        strstr(buf, "停機") || strstr(buf, "MessageBox") ||
+        strstr(buf, "SELFTEST")) {
         fflush(stdout);
         pending = 0;
     }
@@ -188,6 +189,7 @@ static std::map<int, FILE*> g_dosFiles;
 static int g_dosNextHandle = 5;
 static std::string g_dosBaseDir;  // guest exe 目錄（相對路徑基準）
 static std::string g_lastFileFail;  // 最近開啟失敗檔案（停機診斷用）
+static uint16_t g_lastDosError = 0;  // AH=59 extended error
 static uint16_t g_dtaSel = 0, g_dtaOff = 0x80;
 
 // ANSI（Big5/CP950）轉寬字元；混排西文高位元組（如 CP1252
@@ -1497,7 +1499,8 @@ static void CpuStep(Cpu& c) {
             case 0x4E: case 0x4F: {  // find first/next（萬用字元）
                 // 第二十一輪：CONTROL 以 *.CPL 列舉控制面板，
                 // 舊碼只支援確切檔名、AH=4F 永遠失敗
-                static std::vector<std::pair<std::string, uint32_t>> found;
+                static std::vector<std::tuple<std::string, uint32_t,
+                                               uint8_t>> found;
                 static size_t foundIdx = 0;
                 if (ah == 0x4E) {
                     found.clear(); foundIdx = 0;
@@ -1534,14 +1537,18 @@ static void CpuStep(Cpu& c) {
                                                   &fd);
                         if (h == INVALID_HANDLE_VALUE) continue;
                         do {
-                            if (fd.dwFileAttributes &
-                                FILE_ATTRIBUTE_DIRECTORY)
-                                continue;
+                            bool isDir = fd.dwFileAttributes &
+                                         FILE_ATTRIBUTE_DIRECTORY;
+                            // DOS find：CX 含 0x10 才列目錄
+                            // （第二十四輪 VB Dir$ 查 AHU 目錄）
+                            if (isDir && !(c.CX() & 0x10)) continue;
                             std::string fn;
                             for (wchar_t wc : std::wstring(fd.cFileName))
                                 fn.push_back(wc < 128 ? (char)wc : '?');
+                            if (fn == "." || fn == "..") continue;
                             found.push_back(
-                                {fn, fd.nFileSizeLow});
+                                {fn, fd.nFileSizeLow,
+                                 (uint8_t)(isDir ? 0x10 : 0x20)});
                         } while (FindNextFileW(h, &fd));
                         FindClose(h);
                         if (!found.empty()) break;
@@ -1553,12 +1560,12 @@ static void CpuStep(Cpu& c) {
                          (int)found.size());
                 }
                 if (foundIdx >= found.size()) {
-                    c.cf = true; c.AX() = 18; return;
+                    c.cf = true; c.AX() = 18; g_lastDosError = 18; return;
                 }
-                auto [base, sz] = found[foundIdx++];
+                auto [base, sz, dattr] = found[foundIdx++];
                 uint16_t dtaSel = g_dtaSel, dtaOff = g_dtaOff;
                 if (!dtaSel) { dtaSel = 0x0AB0; dtaOff = 0x80; }
-                g_mem.Write8(dtaSel, (uint16_t)(dtaOff + 21), 0x20);
+                g_mem.Write8(dtaSel, (uint16_t)(dtaOff + 21), dattr);
                 g_mem.Write16(dtaSel, (uint16_t)(dtaOff + 22), 0);
                 g_mem.Write16(dtaSel, (uint16_t)(dtaOff + 24), 0x5821);
                 g_mem.Write32(dtaSel, (uint16_t)(dtaOff + 26), sz);
@@ -1576,6 +1583,11 @@ static void CpuStep(Cpu& c) {
             case 0x43: c.CX() = 0x20; c.cf = false; return;   // 檔案屬性 archive
             case 0x57: c.CX() = 0; c.DX() = 0x5821; c.cf = false; return;  // 檔案日期時間
             case 0x36: c.AX() = 8; c.BX() = 0xFFFF; c.CX() = 512; c.DX() = 0xFFFF; return;  // 磁碟空間
+            case 0x59:  // extended error（同 Dos3Call AH=59）
+                c.AX() = g_lastDosError;
+                c.BX() = g_lastDosError == 2 ? 0x0804 : 0;
+                c.CX() = g_lastDosError == 2 ? 0x0200 : 0;
+                c.cf = false; return;
             default: {
                 static std::set<int> seen;
                 if (!seen.count(ah)) { seen.insert(ah);
@@ -2077,6 +2089,34 @@ static void CpuStep(Cpu& c) {
             DecodeRM(c, segOverride, addr32);
             return;
         }
+        if (op2 == 0x02 || op2 == 0x03) {  // LAR/LSL reg, r/m16
+            RM rm = DecodeRM(c, segOverride, addr32);
+            uint16_t sel = (uint16_t)ReadRM(c, rm, 16);
+            if (sel && g_mem.Valid(sel)) {
+                c.zf = true;
+                c.SetReg(rm.reg, W,
+                         op2 == 0x02 ? 0xC000
+                                     : (uint32_t)g_mem.Size(sel) - 1);
+            } else c.zf = false;
+            return;
+        }
+        if (op2 == 0x00) {  // SLDT/STR/LLDT/LTR/VERR/VERW
+            RM rm = DecodeRM(c, segOverride, addr32);
+            if (rm.reg == 4 || rm.reg == 5) {  // VERR/VERW
+                uint16_t sel = (uint16_t)ReadRM(c, rm, 16);
+                c.zf = sel && g_mem.Valid(sel);
+            } else if (rm.reg == 0 || rm.reg == 1) {
+                WriteRM(c, rm, 16, 0);
+            }
+            return;
+        }
+        if (op2 == 0x01) {  // SGDT/SIDT/LGDT/LIDT/SMSW/LMSW/INVLPG
+            RM rm = DecodeRM(c, segOverride, addr32);
+            if (rm.reg == 4) WriteRM(c, rm, W, 0x0031);  // SMSW: PE
+            return;
+        }
+        if (op2 == 0x06 || op2 == 0x08 || op2 == 0x09)
+            return;  // CLTS/INVD/WBINVD
         c.Fault("未實作 0F opcode", startIp, op2);
         return;
     }
@@ -3073,7 +3113,14 @@ struct GuestClass {
     uint16_t hbrBackground = 0;  // guest class brush（0=NULL，第十五輪）
     uint16_t classStyle = 0;
     int16_t cbClsExtra = 0, cbWndExtra = 0;  // 第十六輪 VB 控制項
+    std::wstring baseClass;  // 衍生自標準控制項類別（VB Thunder*，
+                             // GetClassInfo(BUTTON/EDIT) 後 RegisterClass）
 };
+static std::map<uint16_t, std::wstring> g_stdProcThunks;  // thunkOff->標準類別
+static std::map<HWND, WNDPROC> g_hostOrigProc;  // 子類化前宿主原 proc
+static std::wstring g_lastStdClassQuery;
+static long g_apiSeq = 0;
+static long g_lastStdQuerySeq = -100;
 static std::set<HWND> g_needErase;  // erase 未處理，BeginPaint 報 fErase
 static std::set<HDC> g_paintGetDc;  // BeginPaint 改用 GetDC 的 DC（EndPaint 改 ReleaseDC）
 static std::map<HDC, POINT> g_drawDcOffset;  // DRAWITEM 離屏 DC viewport offset（對 guest 隱藏）
@@ -6343,6 +6390,83 @@ static uint32_t GuestSendMessage(HWND hwnd, uint16_t msg, uint16_t wp,
     }
 }
 
+// 標準控制項類別 proc 呼叫（VB Thunder* 衍生類別委派
+// paint/WM_CHAR/WM_SETTEXT 給 BUTTON/EDIT 等舊 proc）。
+// 宿主視窗本身以標準類別建立並子類化，g_hostOrigProc 為原 proc。
+static uint32_t CallStdClassProc(const std::wstring& base, HWND hwnd,
+                                 uint16_t msg, uint16_t wp, uint32_t lp) {
+    if (!hwnd) return 0;
+    WNDPROC proc = nullptr;
+    auto it = g_hostOrigProc.find(hwnd);
+    if (it != g_hostOrigProc.end()) proc = it->second;
+    if (!proc) {
+        WNDCLASSW wc{};
+        if (GetClassInfoW(nullptr, base.c_str(), &wc))
+            proc = wc.lpfnWndProc;
+    }
+    if (!proc) return (uint32_t)DefWindowProcW(hwnd, msg, wp, (LPARAM)lp);
+    // lParam 為宿主結構指標的訊息：guest 傳的是 Win16 far ptr，
+    // 不可直接交宿主 proc 解參照。WM_NCCREATE/WM_CREATE 宿主
+    // 建立時原 proc 已收到真 CREATESTRUCT，委派改 no-op 成功
+    if (msg == WM_NCCREATE) return 1;
+    if (msg == WM_CREATE || msg == WM_NCCALCSIZE ||
+        msg == WM_WINDOWPOSCHANGING || msg == WM_WINDOWPOSCHANGED ||
+        msg == WM_GETMINMAXINFO || msg == 0x007C || msg == 0x007D ||
+        msg == WM_DRAWITEM || msg == WM_MEASUREITEM ||
+        msg == WM_DELETEITEM || msg == WM_COMPAREITEM)
+        return 0;
+    // Win16 控制項訊息值轉 Win32（同 GuestSendMessage 對映）
+    uint16_t hmsg = msg;
+    if (msg >= 0x400 && msg < 0x500) {
+        if (base == L"LISTBOX" && msg >= 0x401) hmsg = 0x180 + (msg - 0x401);
+        else if (base == L"COMBOBOX") hmsg = 0x140 + (msg - 0x400);
+        else if (base == L"EDIT") hmsg = 0xB0 + (msg - 0x400);
+        else if (base == L"BUTTON") hmsg = 0xF0 + (msg - 0x400);
+    }
+    uint16_t lpSel = lp >> 16, lpOff = lp & 0xFFFF;
+    if (hmsg == WM_SETTEXT || hmsg == LB_ADDSTRING ||
+        hmsg == LB_INSERTSTRING || hmsg == CB_ADDSTRING ||
+        hmsg == CB_INSERTSTRING || hmsg == 0x00C2 ||
+        hmsg == LB_SELECTSTRING || hmsg == LB_FINDSTRING ||
+        hmsg == LB_FINDSTRINGEXACT || hmsg == CB_SELECTSTRING ||
+        hmsg == CB_FINDSTRING || hmsg == CB_FINDSTRINGEXACT ||
+        hmsg == LB_DIR || hmsg == CB_DIR) {
+        std::wstring t = lpSel ? ToWide(g_mem.ReadStr(lpSel, lpOff)) : L"";
+        return (uint32_t)CallWindowProcW(proc, hwnd, hmsg, wp,
+                                         (LPARAM)t.c_str());
+    }
+    if (hmsg == WM_GETTEXT) {
+        std::vector<wchar_t> buf(wp + 1, 0);
+        LRESULT r = CallWindowProcW(proc, hwnd, hmsg, wp + 1,
+                                    (LPARAM)buf.data());
+        if (lpSel) WriteGuestStr(lpSel, lpOff, FromWide(buf.data()), wp);
+        return (uint32_t)r;
+    }
+    if (hmsg == LB_GETTEXT || hmsg == CB_GETLBTEXT) {
+        wchar_t buf[512] = {};
+        LRESULT r = CallWindowProcW(proc, hwnd, hmsg, wp, (LPARAM)buf);
+        if (lpSel && r >= 0)
+            WriteGuestStr(lpSel, lpOff, FromWide(buf), 512);
+        return (uint32_t)r;
+    }
+    if (hmsg == WM_SETFONT)
+        return (uint32_t)CallWindowProcW(proc, hwnd, hmsg,
+                                         (WPARAM)HostGdiObj(wp), lp);
+    return (uint32_t)CallWindowProcW(proc, hwnd, hmsg, wp, (LPARAM)lp);
+}
+
+// 衍生標準類別宿主視窗子類化：訊息先進 HostWndProc 轉 guest，
+// guest CallWindowProc(舊標準 proc) 再進原 BUTTON/EDIT proc
+static void SubclassStdBase(HWND hwnd, GuestClass* gc) {
+    if (!hwnd || !gc || gc->baseClass.empty()) return;
+    if (g_hostOrigProc.count(hwnd)) return;
+    WNDPROC orig = (WNDPROC)SetWindowLongPtrW(
+        hwnd, GWLP_WNDPROC, (LONG_PTR)HostWndProc);
+    if (orig) g_hostOrigProc[hwnd] = orig;
+    Logf("[API] 衍生類別 %ls 宿主 %ls 子類化 guest=%04X\n",
+         gc->name.c_str(), gc->baseClass.c_str(), GuestHwnd(hwnd));
+}
+
 // DLGTEMPLATE（Win16）解析與建立
 struct DlgItemTpl {
     int x, y, cx, cy, id;
@@ -6951,6 +7075,23 @@ static bool IniGetString(const std::string& file, const std::string& section,
             return true;
         }
     }
+    // 虛擬 WIN.INI 預設印表機（明標虛擬裝置，CreateDC 走模擬
+    // DC）：真 Windows 有預設印表機時 [windows] device 非空，
+    // VB Printer 物件讀空值觸發 Illegal function call
+    // （第二十四輪 CAS31 主表單初始化）
+    std::string base = file;
+    size_t bs = base.find_last_of("\\/");
+    if (bs != std::string::npos) base = base.substr(bs + 1);
+    if (UpperStr(base) == "WIN.INI") {
+        if (UpperStr(section) == "WINDOWS" && UpperStr(key) == "DEVICE") {
+            out = "Generic / Text Only,TTY,LPT1:";
+            return true;
+        }
+        if (UpperStr(section) == "DEVICES") {
+            out = "TTY,LPT1:";
+            return true;
+        }
+    }
     return false;
 }
 static bool IniSetString(const std::string& file, const std::string& section,
@@ -7377,6 +7518,52 @@ static std::string GuestPath(const std::string& p) {
     for (auto& ch : r) if (ch == '\\') ch = '/';
     return r;
 }
+// 大小寫不敏感路徑解析（真 Windows 語意；Wine/Linux 底層
+// 區分大小寫）：逐段掃目錄找 _stricmp 命中，回實際大小寫
+// 路徑；最後一段可含萬用字元、原樣保留。解析失敗回原路徑。
+static std::string ResolveCaseInsensitive(const std::string& p) {
+    std::string path = GuestPath(p);
+    while (path.find("//") != std::string::npos)
+        path.replace(path.find("//"), 2, "/");
+    if (path.size() > 1 && path[1] == ':') path = path.substr(2);
+    while (!path.empty() && path[0] == '/') path = path.substr(1);
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (pos <= path.size()) {
+        size_t sl = path.find('/', pos);
+        parts.push_back(path.substr(
+            pos, sl == std::string::npos ? std::string::npos
+                                         : sl - pos));
+        if (sl == std::string::npos) break;
+        pos = sl + 1;
+    }
+    std::string cur;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (parts[i].empty() || parts[i] == ".") continue;
+        if (i + 1 == parts.size()) {  // 最後一段原樣
+            if (!cur.empty()) cur += "/";
+            cur += parts[i];
+            break;
+        }
+        std::string scanDir = cur.empty() ? "*" : cur + "/*";
+        struct _finddata_t fdt {};
+        intptr_t fh = _findfirst(scanDir.c_str(), &fdt);
+        std::string hit;
+        if (fh != -1) {
+            do {
+                if (_stricmp(fdt.name, parts[i].c_str()) == 0) {
+                    hit = fdt.name;
+                    break;
+                }
+            } while (_findnext(fh, &fdt) == 0);
+            _findclose(fh);
+        }
+        if (hit.empty()) return path;  // 解析失敗回原樣
+        if (!cur.empty()) cur += "/";
+        cur += hit;
+    }
+    return cur.empty() ? path : cur;
+}
 static HWND HostInsertAfter(uint16_t g) {
     if (g == 0) return HWND_TOP;
     if (g == 1) return HWND_BOTTOM;
@@ -7655,7 +7842,7 @@ static bool DispatchApi7(const std::string& name, const Import& im,
         // INT 21h 子集轉宿主（部分實作，明標）：AH=功能號
         Cpu& c = g_cpu;
         uint8_t ah = (c.AX() >> 8) & 0xFF;
-        Logf("[KERNEL] Dos3Call AH=%02X BX=%04X CX=%04X DS:DX=%04X:%04X（子集）\n", ah, c.BX(), c.CX(), c.DS(), c.DX());
+        Logf("[KERNEL] Dos3Call AX=%04X BX=%04X CX=%04X DS:DX=%04X:%04X（子集）\n", c.AX(), c.BX(), c.CX(), c.DS(), c.DX());
         auto setCarry = [&](bool on) {
             c.cf = on;
         };
@@ -7814,7 +8001,12 @@ static bool DispatchApi7(const std::string& name, const Import& im,
                 if (!f && (al & 3) == 2) f = fopen(path.c_str(), "rb");
                 Logf("[KERNEL] Dos3Call AH=%02X %s -> %s\n", ah,
                      name.c_str(), f ? "OK" : "失敗");
-                if (!f) { setCarry(true); c.AX() = 2; break; }
+                if (!f) {
+                    setCarry(true); c.AX() = 2;
+                    g_lastDosError = 2;  // file not found
+                    break;
+                }
+                g_lastDosError = 0;
                 c.AX() = GuestFile(f);
                 setCarry(false);
                 break;
@@ -7910,41 +8102,143 @@ static bool DispatchApi7(const std::string& name, const Import& im,
             case 0x47:  // get cwd DS:SI（不含磁碟/前導斜線）
                 g_mem.Write8(c.DS(), c.SI(), 0);
                 c.AX() = 0x0100; setCarry(false); break;
-            case 0x43:  // 檔案屬性
-                c.CX() = 0x20; setCarry(false); break;
+            case 0x43: {  // 檔案屬性 AL=0 取/AL=1 設定 DS:DX
+                // 真 DOS：檔案不存在 CF=1 AX=2。舊實作恆成功
+                // 回 archive，Jet 查 .ldb 鎖檔誤判存在而中止
+                // （第二十四輪 CAS31）
+                std::string name = g_mem.ReadStr(c.DS(), c.DX());
+                std::string gp = ResolveCaseInsensitive(name);
+                DWORD attr = GetFileAttributesW(ToWide(gp).c_str());
+                if (attr == INVALID_FILE_ATTRIBUTES &&
+                    !g_dosBaseDir.empty()) {
+                    size_t sl = gp.find_last_of('/');
+                    std::string base = sl == std::string::npos
+                                           ? gp : gp.substr(sl + 1);
+                    attr = GetFileAttributesW(
+                        ToWide(g_dosBaseDir + base).c_str());
+                    if (attr == INVALID_FILE_ATTRIBUTES) {
+                        WIN32_FIND_DATAW fd{};
+                        HANDLE hh = FindFirstFileW(
+                            ToWide(g_dosBaseDir + "*").c_str(), &fd);
+                        if (hh != INVALID_HANDLE_VALUE) {
+                            do {
+                                if (_stricmp(FromWide(fd.cFileName)
+                                                 .c_str(),
+                                             base.c_str()) == 0) {
+                                    attr = fd.dwFileAttributes;
+                                    break;
+                                }
+                            } while (FindNextFileW(hh, &fd));
+                            FindClose(hh);
+                        }
+                    }
+                }
+                Logf("[KERNEL] Dos3Call AH=43 AL=%02X %s -> %s\n",
+                     c.AX() & 0xFF, name.c_str(),
+                     attr == INVALID_FILE_ATTRIBUTES ? "不存在"
+                                                     : "存在");
+                if (attr == INVALID_FILE_ATTRIBUTES) {
+                    setCarry(true); c.AX() = 2;
+                    g_lastDosError = 2;
+                    break;
+                }
+                if ((c.AX() & 0xFF) == 0) {
+                    uint16_t dosAttr = 0x20;  // archive
+                    if (attr & FILE_ATTRIBUTE_DIRECTORY) dosAttr = 0x10;
+                    if (attr & FILE_ATTRIBUTE_READONLY) dosAttr |= 0x01;
+                    c.CX() = dosAttr;
+                }
+                g_lastDosError = 0;
+                setCarry(false); break;
+            }
             case 0x57:  // 檔案日期時間
                 c.CX() = 0; c.DX() = 0x5821; setCarry(false); break;
-            case 0x59:  // extended error：無錯誤
-                c.AX() = 0; c.BX() = 0; c.CX() = 0;
+            case 0x59:  // extended error：AX=錯誤碼 BH=class
+                        // BL=action CH=locus（真 DOS 語意；舊實作
+                        // 恆回 0，Jet 無法分辨 .ldb 不存在可建立）
+                c.AX() = g_lastDosError;
+                c.BX() = g_lastDosError == 2 ? 0x0804 : 0;
+                c.CX() = g_lastDosError == 2 ? 0x0200 : 0;
                 setCarry(false); break;
             case 0x4E: case 0x4F: {  // find first/next DS:DX
-                static std::vector<std::pair<std::string, uint32_t>> found;
+                static std::vector<std::tuple<std::string, uint32_t,
+                                               uint8_t>> found;
                 static size_t foundIdx = 0;
                 if (ah == 0x4E) {
                     found.clear(); foundIdx = 0;
                     std::string name = g_mem.ReadStr(c.DS(), c.DX());
                     std::string pat = GuestPath(name);
+                    for (auto& ch : pat) if (ch == '\\') ch = '/';
+                    while (pat.find("//") != std::string::npos)
+                        pat.replace(pat.find("//"), 2, "/");
                     std::vector<std::string> cands;
+                    cands.push_back(ResolveCaseInsensitive(pat));
                     cands.push_back(pat);
                     if (!g_dosBaseDir.empty()) {
                         cands.push_back(g_dosBaseDir + pat);
-                        size_t sl = pat.find_last_of('/');
-                        if (sl != std::string::npos)
-                            cands.push_back(g_dosBaseDir +
-                                            pat.substr(sl + 1));
+                        // basename fallback 只限裸檔名 pattern；
+                        // 有目錄成分時抓 basename 會列錯目錄
+                        // （第二十四輪 AHU\*.* 列到 CODE）
+                        if (pat.find('/') == std::string::npos)
+                            cands.push_back(g_dosBaseDir + pat);
+                        // 無萬用字元的確切檔名：guest 目錄
+                        // basename 候選（S:\E20-II\*.MDB 對映
+                        // 安裝目錄；有萬用字元不做，避免列錯目錄）
+                        size_t sl2 = pat.find_last_of('/');
+                        std::string bn = sl2 == std::string::npos
+                                             ? pat
+                                             : pat.substr(sl2 + 1);
+                        if (bn.find_first_of("*?") ==
+                            std::string::npos)
+                            cands.push_back(g_dosBaseDir + bn);
                     }
                     for (auto& cand : cands) {
                         WIN32_FIND_DATAW fd{};
                         HANDLE hh = FindFirstFileW(ToWide(cand).c_str(),
                                                    &fd);
-                        if (hh == INVALID_HANDLE_VALUE) continue;
-                        do {
-                            if (fd.dwFileAttributes &
-                                FILE_ATTRIBUTE_DIRECTORY)
+                        if (hh == INVALID_HANDLE_VALUE) {
+                            // 大小寫不敏感解析（真 Windows 語意；
+                            // Wine/Linux 底層區分大小寫，
+                            // E20XXCFG.MDB vs E20xxcfg.mdb）
+                            size_t sl = cand.find_last_of('/');
+                            if (sl == std::string::npos) continue;
+                            std::string dir = cand.substr(0, sl + 1);
+                            std::string base = cand.substr(sl + 1);
+                            if (base.find_first_of("*?") !=
+                                std::string::npos)
                                 continue;
+                            struct _finddata_t fdt {};
+                            intptr_t fh = _findfirst(
+                                (dir + "*").c_str(), &fdt);
+                            Logf("[KERNEL] find 大小寫掃描 %s* fh=%d\n",
+                                 dir.c_str(), (int)fh);
+                            if (fh == -1) continue;
+                            bool any = false;
+                            do {
+                                std::string fn = fdt.name;
+                                if (_stricmp(fn.c_str(),
+                                             base.c_str()) != 0)
+                                    continue;
+                                bool isDir = fdt.attrib & _A_SUBDIR;
+                                if (isDir && !(c.CX() & 0x10)) continue;
+                                found.push_back(
+                                    {fn, (uint32_t)fdt.size,
+                                     (uint8_t)(isDir ? 0x10 : 0x20)});
+                                any = true;
+                            } while (_findnext(fh, &fdt) == 0);
+                            _findclose(fh);
+                            if (any) break;
+                            continue;
+                        }
+                        do {
+                            bool isDir = fd.dwFileAttributes &
+                                         FILE_ATTRIBUTE_DIRECTORY;
+                            if (isDir && !(c.CX() & 0x10)) continue;
+                            std::string fn = FromWide(fd.cFileName);
+                            if (fn == "." || fn == "..") continue;
                             found.push_back(
-                                {FromWide(fd.cFileName),
-                                 fd.nFileSizeLow});
+                                {fn, fd.nFileSizeLow,
+                                 (uint8_t)(isDir ? 0x10 : 0x20)});
                         } while (FindNextFileW(hh, &fd));
                         FindClose(hh);
                         if (!found.empty()) break;
@@ -7953,12 +8247,12 @@ static bool DispatchApi7(const std::string& name, const Import& im,
                          name.c_str(), (int)found.size());
                 }
                 if (foundIdx >= found.size()) {
-                    setCarry(true); c.AX() = 18; break;
+                    setCarry(true); c.AX() = 18; g_lastDosError = 18; break;
                 }
-                auto [base, sz] = found[foundIdx++];
+                auto [base, sz, dattr] = found[foundIdx++];
                 uint16_t dtaSel = g_dtaSel ? g_dtaSel : 0x0AB0;
                 uint16_t dtaOff = g_dtaSel ? g_dtaOff : 0x80;
-                g_mem.Write8(dtaSel, (uint16_t)(dtaOff + 21), 0x20);
+                g_mem.Write8(dtaSel, (uint16_t)(dtaOff + 21), dattr);
                 g_mem.Write16(dtaSel, (uint16_t)(dtaOff + 22), 0);
                 g_mem.Write16(dtaSel, (uint16_t)(dtaOff + 24), 0x5821);
                 g_mem.Write32(dtaSel, (uint16_t)(dtaOff + 26), sz);
@@ -8910,6 +9204,9 @@ static bool DispatchApi7(const std::string& name, const Import& im,
         auto git = g_classes.find(wcls);
         if (git != g_classes.end()) gc = &git->second;
         EnsureHostClass(wcls);
+        std::wstring hostCls = gc && !gc->baseClass.empty()
+                                   ? gc->baseClass
+                                   : HostClassName(wcls);
         // Delphi TApplication 主表單 parent 是隱藏的 Application
         // 視窗，座標為螢幕座標；當子視窗建會被裁成窄條
         // （PCMag Checkers 實測）。parent 隱藏且 style 有
@@ -8955,11 +9252,12 @@ static bool DispatchApi7(const std::string& name, const Import& im,
                 Logf("[API] CreateWindowEx(frame) 失敗 err=%lu，probe=%p err=%lu，改原生框\n",
                      GetLastError(), (void*)probe, GetLastError());
                 if (probe) DestroyWindow(probe);
-                hwnd = CreateWindowExW(0, HostClassName(wcls).c_str(),
+                hwnd = CreateWindowExW(0, hostCls.c_str(),
                                        title.c_str(), style, x, y, fw, fh,
                                        parent, nullptr, g_inst, gc);
                 if (!hwnd) { out = 0; return true; }
                 if (gc) g_windowClass[hwnd] = gc;
+                SubclassStdBase(hwnd, gc);
                 uint16_t g2 = GuestHwnd(hwnd);
                 if (gc && gc->wndProcSel)
                     SendWmCreate(gc->wndProcSel, gc->wndProcOff, g2, style,
@@ -8972,7 +9270,7 @@ static bool DispatchApi7(const std::string& name, const Import& im,
                                (style & (WS_CLIPSIBLINGS | WS_HSCROLL |
                                          WS_VSCROLL));
             hwnd = CreateWindowExW(
-                0, HostClassName(wcls).c_str(), title.c_str(), childStyle,
+                0, hostCls.c_str(), title.c_str(), childStyle,
                 FrameBorderForStyle(style),
                 FrameBorderForStyle(style) + FRAME_CAPTION,
                 std::max(0, fw - 2 * FrameBorderForStyle(style)),
@@ -8985,7 +9283,7 @@ static bool DispatchApi7(const std::string& name, const Import& im,
             g_frames[frame] = fi;
             g_childToFrame[hwnd] = frame;
         } else {
-            hwnd = CreateWindowExW(a.Dword(0), HostClassName(wcls).c_str(), title.c_str(),
+            hwnd = CreateWindowExW(a.Dword(0), hostCls.c_str(), title.c_str(),
                                    style, x, y,
                                    w == CW_USEDEFAULT ? 560 : w,
                                    h == CW_USEDEFAULT ? 400 : h,
@@ -8993,6 +9291,7 @@ static bool DispatchApi7(const std::string& name, const Import& im,
             if (!hwnd) { out = 0; return true; }
         }
         if (gc) g_windowClass[hwnd] = gc;
+        SubclassStdBase(hwnd, gc);
         uint16_t guest = GuestHwnd(hwnd);
         uint16_t menuParam = a.Word(9);
         if (menuParam && g_menus.count(menuParam) && !parent) {
@@ -9021,6 +9320,14 @@ static bool DispatchApi7(const std::string& name, const Import& im,
     if (name == "CallWindowProc") {
         ApiArgs a({4, 2, 2, 2, 4});
         uint16_t pSel, pOff; a.FarPtr(0, pSel, pOff);
+        Logf("[API] CallWindowProc %04X:%04X hwnd=%04X msg=%04X\n",
+             pSel, pOff, a.Word(1), a.Word(2));
+        if (pSel == SEL_THUNK && g_stdProcThunks.count(pOff)) {
+            out = CallStdClassProc(g_stdProcThunks[pOff],
+                                   HostHwnd(a.Word(1)), a.Word(2),
+                                   a.Word(3), a.Dword(4));
+            return true;
+        }
         if (pSel == SEL_THUNK || !pSel) {
             // 指向 DefWindowProc thunk 等：轉宿主預設處理
             HWND h = HostHwnd(a.Word(1));
@@ -15203,6 +15510,7 @@ static bool RunVbFormSubset(const std::string& module) {
 }
 
 static uint32_t DispatchApi(const Import& im) {
+    ++g_apiSeq;
     std::string name = im.name;
     if (name.empty() && im.ordinal >= 0) name = OrdinalName(im.module, im.ordinal);
     // by-name 大小寫變體正規化（VB GetProcAddress
@@ -15237,6 +15545,13 @@ static uint32_t DispatchApi(const Import& im) {
         else if (name == "BWCCDefDlgProc") name = "DefDlgProc";
         else if (name == "BWCCDefWindowProc" ||
                  name == "BWCCDefMDIChildProc") name = "DefWindowProc";
+    }
+    // 標準控制項類別 proc thunk 直接 far call（GetClassInfo 回傳值）
+    if (name.rfind("StdClassProc:", 0) == 0) {
+        ApiArgs a({2, 2, 2, 4});
+        return CallStdClassProc(ToWide(name.substr(13)),
+                                HostHwnd(a.Word(0)), a.Word(1),
+                                a.Word(2), a.Dword(3));
     }
     // Shrinker self-load kernel thunk（loader table 填入）
     if (name == "MyAlloc") {
@@ -15500,6 +15815,18 @@ static uint32_t DispatchApi(const Import& im) {
         gc.cbWndExtra = (int16_t)g_mem.Read16(sel, off + 8);
         gc.menuOff = g_mem.Read16(sel, off + 18);
         gc.menuSel = g_mem.Read16(sel, off + 20);
+        // 標準類別衍生偵測：GetClassInfo(BUTTON/EDIT/...) 後
+        // 立即 RegisterClass 新類別（VB Thunder* intrinsic
+        // 控制項作法），宿主視窗用標準類別建立再子類化，
+        // guest CallWindowProc(舊標準 proc) 才有真控制項狀態
+        if (!g_lastStdClassQuery.empty() &&
+            g_apiSeq - g_lastStdQuerySeq <= 8 &&
+            UpperWide(wcls) != g_lastStdClassQuery) {
+            gc.baseClass = g_lastStdClassQuery;
+            Logf("[API] RegisterClass %ls 衍生自標準類別 %ls\n",
+                 wcls.c_str(), gc.baseClass.c_str());
+            g_lastStdClassQuery.clear();
+        }
         Logf("[API] RegisterClass %ls proc=%04X:%04X menu=%04X:%04X\n",
              wcls.c_str(), procSel, procOff, gc.menuSel, gc.menuOff);
         { char hex[96]; int hp = 0;
@@ -15609,6 +15936,9 @@ static uint32_t DispatchApi(const Import& im) {
         auto it = g_classes.find(wcls);
         if (it != g_classes.end()) gc = &it->second;
         EnsureHostClass(wcls);
+        std::wstring hostCls = gc && !gc->baseClass.empty()
+                                   ? gc->baseClass
+                                   : HostClassName(wcls);
         HWND hwnd = nullptr;
         if (g_win31Frame && !parent && (style & WS_CAPTION) == WS_CAPTION) {
             // Win3.1 框：frame 視窗包住 guest 子視窗
@@ -15655,11 +15985,12 @@ static uint32_t DispatchApi(const Import& im) {
             if (!frame) {
                 Logf("[API] CreateWindow(frame) 失敗 err=%lu，改原生框\n",
                      GetLastError());
-                hwnd = CreateWindowExW(0, HostClassName(wcls).c_str(), title.c_str(),
+                hwnd = CreateWindowExW(0, hostCls.c_str(), title.c_str(),
                                        style, x, y, fw, fh, parent,
                                        nullptr, g_inst, gc);
                 if (!hwnd) return 0;
                 if (gc) g_windowClass[hwnd] = gc;
+                SubclassStdBase(hwnd, gc);
                 g_lastTopClient = hwnd;
                 uint16_t g2 = GuestHwnd(hwnd);
                 if (gc && gc->wndProcSel)
@@ -15671,7 +16002,7 @@ static uint32_t DispatchApi(const Import& im) {
             DWORD childStyle = WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN |
                                    (style & (WS_CLIPSIBLINGS | WS_HSCROLL |
                                              WS_VSCROLL));
-            hwnd = CreateWindowExW(0, HostClassName(wcls).c_str(), title.c_str(), childStyle,
+            hwnd = CreateWindowExW(0, hostCls.c_str(), title.c_str(), childStyle,
                                    FrameBorderForStyle(style),
                                    FrameBorderForStyle(style) + FRAME_CAPTION,
                                    std::max(0, fw - 2 * FrameBorderForStyle(style)),
@@ -15688,7 +16019,7 @@ static uint32_t DispatchApi(const Import& im) {
             g_frames[frame] = fi;
             g_childToFrame[hwnd] = frame;
         } else {
-            hwnd = CreateWindowExW(0, HostClassName(wcls).c_str(), title.c_str(), style,
+            hwnd = CreateWindowExW(0, hostCls.c_str(), title.c_str(), style,
                                    x, y,
                                    w == CW_USEDEFAULT ? 560 : w,
                                    h == CW_USEDEFAULT ? 400 : h,
@@ -15699,7 +16030,7 @@ static uint32_t DispatchApi(const Import& im) {
                 DWORD safe = (style & WS_CHILD) ? WS_CHILD | WS_VISIBLE
                                                 : WS_POPUP;
                 if (style & WS_VISIBLE) safe |= WS_VISIBLE;
-                hwnd = CreateWindowExW(0, HostClassName(wcls).c_str(), title.c_str(),
+                hwnd = CreateWindowExW(0, hostCls.c_str(), title.c_str(),
                                        safe, x, y,
                                        std::max(w == CW_USEDEFAULT ? 560 : w, 1),
                                        std::max(h == CW_USEDEFAULT ? 400 : h, 1),
@@ -15710,7 +16041,7 @@ static uint32_t DispatchApi(const Import& im) {
                     // 最後手段：隱藏 popup 小視窗（OWL/Delphi 隱藏
                     // 應用程式視窗不需要真的顯示），Wine err=2 重試
                     Sleep(400); PumpHostMessages();
-                    hwnd = CreateWindowExW(0, HostClassName(wcls).c_str(), L"",
+                    hwnd = CreateWindowExW(0, hostCls.c_str(), L"",
                                            WS_POPUP, 0, 0, 10, 10,
                                            nullptr, nullptr, g_inst, gc);
                     Logf("[API] CreateWindow 隱藏重試 %d -> %p err=%lu\n",
@@ -15723,6 +16054,7 @@ static uint32_t DispatchApi(const Import& im) {
             }
         }
         if (gc) g_windowClass[hwnd] = gc;
+        SubclassStdBase(hwnd, gc);
         uint16_t guest = GuestHwnd(hwnd);
         uint16_t menuParam = a.Word(8);
         if (!menuParam && gc && (gc->menuSel || gc->menuOff)) {
@@ -16436,10 +16768,12 @@ static uint32_t DispatchApi(const Import& im) {
         std::string path;
         const char* mode = "rb";
         uint16_t ofSel = 0, ofOff = 0;
+        uint16_t ofStyle = 0;
         if (name == "OpenFile") {
             ApiArgs a({4, 4, 2});
             path = a.Str(0);
             uint16_t style = a.Word(2);
+            ofStyle = style;
             if (style & 0x1000) mode = "wb";          // OF_CREATE
             else if ((style & 3) == 1) mode = "r+b";  // OF_WRITE
             else if ((style & 3) == 2) mode = "r+b";  // OF_READWRITE
@@ -16472,6 +16806,27 @@ static uint32_t DispatchApi(const Import& im) {
         for (auto& ch : guestDir) if (ch == '\\') ch = '/';
         bool relative = !path.empty() && path[0] != '/' &&
                         !(path.size() > 1 && path[1] == ':');
+        if (ofStyle & 0x0100) {
+            // OF_PARSE：真 Windows 只把完整路徑填入
+            // OFSTRUCT.szPathName，不開檔、不查存在，回 0
+            // （MSDN/Borland 文件；Wine 同語意）。舊實作當
+            // 一般開檔，檔案不存在回 -1，Jet 對 system.mda
+            // 做 OF_PARSE 取路徑被誤判失敗而中止初始化
+            // （第二十四輪 CAS31 Installed Table 錯誤框根因）
+            std::string full = path;
+            if (relative && full.rfind(guestDir, 0) != 0)
+                full = guestDir + full;
+            for (auto& ch : full) if (ch == '/') ch = '\\';
+            if (ofSel) {
+                g_mem.Write8(ofSel, ofOff, 136);      // cBytes
+                g_mem.Write8(ofSel, ofOff + 1, 1);    // fFixedDisk
+                g_mem.Write16(ofSel, ofOff + 2, 0);   // nErrCode
+                WriteGuestStr(ofSel, ofOff + 8, full, 120);
+            }
+            Logf("[FILE] OpenFile OF_PARSE %s -> %s ret=0\n",
+                 origPath.c_str(), full.c_str());
+            return 0;
+        }
         FILE* f = nullptr;
         if (relative && mode[0] == 'r') {
             // 讀取依序試：原名、guest 目錄+原名、guest 目錄+檔名
@@ -18781,6 +19136,9 @@ static uint32_t DispatchApi(const Import& im) {
             }
         }
         uint32_t value = isLong ? a.Dword(2) : a.Word(2);
+        if (index == -4)
+            Logf("[API] SetWindowLong GWL_WNDPROC guest=%04X "
+                 "value=%08X prev=%08X\n", a.Word(0), value, prev);
         g_windowLongs[h][index] = value;
         if (index == -4) {
             g_wndProcOverride[h] = {(uint16_t)(value >> 16),
@@ -19267,9 +19625,26 @@ static uint32_t DispatchApi(const Import& im) {
         auto it = g_classes.find(cls);
         WNDCLASSW hostWc{};
         std::wstring hostCls = HostControlClass(cls);  // BWCC Bor* 對映
+        Logf("[API] GetClassInfo cls=%ls guest=%d\n", cls.c_str(),
+             it != g_classes.end() ? 1 : 0);
         bool hostOk = GetClassInfoW(g_inst, hostCls.c_str(), &hostWc) != FALSE ||
                       GetClassInfoW(nullptr, hostCls.c_str(), &hostWc) != FALSE;
         if (it == g_classes.end() && !hostOk) return 0;
+        bool isStd = it == g_classes.end() &&
+            (hostCls == L"BUTTON" || hostCls == L"EDIT" ||
+             hostCls == L"STATIC" || hostCls == L"LISTBOX" ||
+             hostCls == L"COMBOBOX" || hostCls == L"SCROLLBAR");
+        uint32_t stdThunk = 0;
+        if (isStd) {
+            // 真 Windows 回標準類別 proc；舊實作回 0，VB 把 0
+            // 存成 old proc，paint/WM_CHAR 全委派到空 proc，
+            // 按鈕無字、文字框不能打字（第二十四輪 CAS31）
+            g_lastStdClassQuery = hostCls;
+            g_lastStdQuerySeq = g_apiSeq;
+            stdThunk = SystemProcThunk(
+                "USER", "StdClassProc:" + FromWide(hostCls), -1);
+            g_stdProcThunks[(uint16_t)stdThunk] = hostCls;
+        }
         // WNDCLASS16: style, lpfn(4), cbCls, cbWnd, hInst, hIcon,
         //             hCursor, hbr, menuName(4), className(4)
         // 回 guest 類別值（第十八輪 chinasol 分析：cbCls/WndExtra
@@ -19278,13 +19653,17 @@ static uint32_t DispatchApi(const Import& im) {
                                     ? it->second.classStyle
                                     : (uint16_t)hostWc.style);
         g_mem.Write16(sel, (uint16_t)(off + 2),
-                      it != g_classes.end() ? it->second.wndProcOff : 0);
+                      it != g_classes.end() ? it->second.wndProcOff
+                                            : (uint16_t)stdThunk);
         g_mem.Write16(sel, (uint16_t)(off + 4),
-                      it != g_classes.end() ? it->second.wndProcSel : 0);
+                      it != g_classes.end() ? it->second.wndProcSel
+                                            : (uint16_t)(stdThunk >> 16));
         g_mem.Write16(sel, (uint16_t)(off + 6),
-                      it != g_classes.end() ? (uint16_t)it->second.cbClsExtra : 0);
+                      it != g_classes.end() ? (uint16_t)it->second.cbClsExtra
+                                            : (uint16_t)hostWc.cbClsExtra);
         g_mem.Write16(sel, (uint16_t)(off + 8),
-                      it != g_classes.end() ? (uint16_t)it->second.cbWndExtra : 0);
+                      it != g_classes.end() ? (uint16_t)it->second.cbWndExtra
+                                            : (uint16_t)hostWc.cbWndExtra);
         g_mem.Write16(sel, (uint16_t)(off + 10), a.Word(0));
         g_mem.Write16(sel, (uint16_t)(off + 12),
                       it != g_classes.end() ? it->second.icon : 0);
@@ -21338,6 +21717,10 @@ static int ApiParamBytes(const std::string& name) {
 // 單步執行（含 thunk 攔截）；回傳 false 表示結束（sentinel/停機）
 bool StepWithThunk() {
     Cpu& c = g_cpu;
+    static long long stepCount = 0;
+    if ((++stepCount % 20000000) == 0)
+        Logf("[CPU] steps=%lld CS:IP=%04X:%04X DS=%04X SS:SP=%04X:%04X\n",
+             stepCount, c.CS(), c.ip, c.DS(), c.SS(), c.SP());
     if (c.halted) return false;
     if (c.CS() == SEL_SENTINEL) return false;
     if (c.CS() == SEL_THUNK) {
@@ -22457,6 +22840,14 @@ static int SelfTest() {
                 {0x4000, 0x1060, 0x4000, 0x10C0, 128, 0x4000, 0x10A0});
         check(g_mem.ReadStr(0x4000, 0x10C0) == "KeyA=1",
               "Write/GetPrivateProfileSection");
+        // OpenFile OF_PARSE：不存在的檔也只填 OFSTRUCT 回 0
+        putStr(0x1200, "system.mda");
+        uint32_t ofRet = callApi("KERNEL", "OpenFile",
+                                 {0x4000, 0x1200, 0x4000, 0x1280, 0x0100});
+        check(ofRet == 0 && g_mem.Read16(0x4000, 0x1282) == 0 &&
+                  g_mem.ReadStr(0x4000, 0x1288).find("system.mda") !=
+                      std::string::npos,
+              "OpenFile OF_PARSE fills OFSTRUCT, ret 0");
         // USER：視窗 + DeferWindowPos + SetWindowPos
         HWND win = CreateWindowExW(0, L"STATIC", L"v7win", WS_POPUP,
                                    10, 10, 300, 200, nullptr, nullptr,
@@ -22527,7 +22918,9 @@ static int SelfTest() {
         check(callApi("USER", "GetKBCodePage", {}) == 950 &&
                   callApi("USER", "GetDialogBaseUnits", {}) != 0,
               "GetKBCodePage/GetDialogBaseUnits");
-        DestroyWindow(win);
+        // Wine 下對此 STATIC popup Hide/Destroy 會卡住
+        // （第二十四輪 selftest 迴歸定位），視窗留待行程結束
+        (void)win;
         // GDI：region 組 + EnumObjects/Fonts + 字型資訊
         uint32_t scrDc = callApi("USER", "GetDC", {0});
         uint32_t memDc = callApi("GDI", "CreateCompatibleDC",
