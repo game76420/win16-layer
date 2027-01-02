@@ -3583,6 +3583,15 @@ static uint32_t CallGuestDS(uint16_t sel, uint16_t off,
     long guard = 0;
     uint32_t trace[16] = {};
     int tracePos = 0;
+    // 通用診斷：WIN16_TRACE=CS:IP（十六進位）命中時印暫存器
+    // 與 DS 前 64 bytes，前 40 次（第二十八輪 heap 走訪定位）
+    uint32_t tracePc = 0;
+    int traceHits = 0;
+    if (const char* tp = getenv("WIN16_TRACE")) {
+        unsigned cs = 0, ip = 0;
+        if (sscanf(tp, "%x:%x", &cs, &ip) == 2)
+            tracePc = (cs << 16) | ip;
+    }
     while (!c.halted && c.CS() != SEL_SENTINEL) {
         trace[tracePos++ & 15] = ((uint32_t)c.CS() << 16) | c.ip;
         // lcall 0000:0000（MFC 物件 vtable 未建，CTCD INITDIALOG，
@@ -3626,6 +3635,20 @@ static uint32_t CallGuestDS(uint16_t sel, uint16_t off,
             c.halted = true;
             if (c.fault.empty()) c.fault = "回呼指令數超過上限（可能忙迴圈）";
             break;
+        }
+        if (tracePc && traceHits < 40 &&
+            (((uint32_t)c.CS() << 16) | c.ip) == tracePc) {
+            ++traceHits;
+            Logf("[TRACE] %04X:%04X DS=%04X AX=%04X BX=%04X CX=%04X "
+                 "DX=%04X SI=%04X DI=%04X SS:SP=%04X:%04X BP=%04X\n",
+                 c.CS(), c.ip, c.DS(), c.AX(), c.BX(), c.CX(), c.DX(),
+                 c.SI(), c.DI(), c.SS(), c.SP(), c.BP());
+            for (int i = 0; i < 64; i += 16) {
+                Logf("[TRACE] DS:%04X", i);
+                for (int j = 0; j < 16; j += 2)
+                    Logf(" %04X", g_mem.Read16(c.DS(), (uint16_t)(i + j)));
+                Logf("\n");
+            }
         }
         extern bool StepWithThunk();
         if (!StepWithThunk()) break;
@@ -3822,6 +3845,13 @@ struct GlobalBlock { uint32_t size = 0; int lockCount = 0; uint16_t flags = 0; }
 static std::map<uint16_t, GlobalBlock> g_globalBlocks;
 static uint16_t GuestGlobalAlloc(uint16_t flags, uint32_t size) {
     if (size == 0) size = 1;
+    // 真 Win16 global heap 以 paragraph（16 bytes）為配置
+    // 粒度，GlobalSize 回進位後大小（第二十八輪 CAS31
+    // 根因：VBRUN heap segment 請求 747 bytes，GlobalSize
+    // 回奇數 747 使 heap descriptor end=02EB 奇數，最後
+    // block span 奇數，free-list 走訪步進偶數永遠錯過
+    // end、掃出 segment 外寫壞 descriptor、遞迴重試）。
+    size = (size + 15) & ~15u;
     uint16_t sel = g_mem.Alloc(size);
     // handle=偶數 sel、selector=sel+1（奇數）；huge block 兩者
     // 都要逐 64K 槽（guest 以 GlobalLock 回的奇數 selector
@@ -17378,6 +17408,8 @@ static uint32_t DispatchApi(const Import& im) {
     }
     if (name == "GlobalReAlloc") {
         ApiArgs a({2, 4, 2});
+        // paragraph 進位同 GlobalAlloc（第二十八輪）
+        uint32_t newSize = (a.Dword(1) + 15) & ~15u;
         uint16_t h = GlobalHandleNorm(a.Word(0));
         auto it = g_globalBlocks.find(h);
         if (it == g_globalBlocks.end()) {
@@ -17385,14 +17417,14 @@ static uint32_t DispatchApi(const Import& im) {
             // handle：Shrinker LoadAppSeg 以回傳值==原 handle
             // 判定成功，配新 handle 會被判失敗
             if (g_mem.Valid(h)) {
-                g_globalBlocks[h] = {a.Dword(1), 0, a.Word(2)};
-                g_mem.Resize(h, a.Dword(1));
+                g_globalBlocks[h] = {newSize, 0, a.Word(2)};
+                g_mem.Resize(h, newSize);
                 return h;
             }
             return GuestGlobalAlloc(a.Word(2), a.Dword(1));
         }
-        it->second.size = a.Dword(1);
-        g_mem.Resize(h, a.Dword(1));
+        it->second.size = newSize;
+        g_mem.Resize(h, newSize);
         return h;
     }
     if (name == "GlobalHandle") {
@@ -22783,6 +22815,12 @@ static int SelfTest() {
         check(g_mem.Read8(h, 0) == 'W' && g_mem.Read8(h, 1) == '1',
               "GlobalAlloc guest read/write");
         check(g_globalBlocks[h].size == 64, "GlobalSize record");
+        // paragraph 進位（第二十八輪 CAS31 heap end 奇數根因）
+        uint16_t h2 = GuestGlobalAlloc(0, 747);
+        check(h2 != 0 && g_globalBlocks[h2].size == 752,
+              "GlobalAlloc paragraph rounding");
+        g_globalBlocks.erase(h2);
+        g_mem.Free(h2);
         g_globalBlocks.erase(h);
         g_mem.Free(h);
         g_cpu.DS() = 0x4000;
@@ -24554,6 +24592,13 @@ int main(int argc, char** argv) {
     Logf("開始執行 guest：CS:IP=%04X:%04X DS=%04X SS:SP=%04X:%04X frame=%s\n",
          c.CS(), c.ip, c.DS(), c.SS(), c.SP(),
          g_win31Frame ? "Win3.1" : "native");
+    uint32_t tracePcMain = 0;
+    int traceHitsMain = 0;
+    if (const char* tp = getenv("WIN16_TRACE")) {
+        unsigned cs = 0, ip = 0;
+        if (sscanf(tp, "%x:%x", &cs, &ip) == 2)
+            tracePcMain = (cs << 16) | ip;
+    }
     long guard = 0;
     uint32_t trace[16] = {};
     int tracePos = 0;
@@ -24582,8 +24627,24 @@ int main(int argc, char** argv) {
         }
         // 忙迴圈診斷：每 200 萬指令印目前位置（TEXTMAN 卡點定位）
         if ((guard % 500000L) == 0)
-            Logf("[MAIN] %ldK 指令 now=%04X:%04X SS:SP=%04X:%04X BP=%04X\n",
-                 guard / 1000L, c.CS(), c.ip, c.SS(), c.SP(), c.BP());
+            Logf("[MAIN] %ldK 指令 now=%04X:%04X SS:SP=%04X:%04X BP=%04X "
+                 "DS=%04X AX=%04X BX=%04X CX=%04X DX=%04X SI=%04X DI=%04X\n",
+                 guard / 1000L, c.CS(), c.ip, c.SS(), c.SP(), c.BP(),
+                 c.DS(), c.AX(), c.BX(), c.CX(), c.DX(), c.SI(), c.DI());
+        if (tracePcMain && traceHitsMain < 40 &&
+            (((uint32_t)c.CS() << 16) | c.ip) == tracePcMain) {
+            ++traceHitsMain;
+            Logf("[TRACE] %04X:%04X DS=%04X AX=%04X BX=%04X CX=%04X "
+                 "DX=%04X SI=%04X DI=%04X SS:SP=%04X:%04X BP=%04X\n",
+                 c.CS(), c.ip, c.DS(), c.AX(), c.BX(), c.CX(), c.DX(),
+                 c.SI(), c.DI(), c.SS(), c.SP(), c.BP());
+            for (int i = 0; i < 64; i += 16) {
+                Logf("[TRACE] DS:%04X", i);
+                for (int j = 0; j < 16; j += 2)
+                    Logf(" %04X", g_mem.Read16(c.DS(), (uint16_t)(i + j)));
+                Logf("\n");
+            }
+        }
         if (!StepWithThunk()) break;
     }
     if (c.halted) {
