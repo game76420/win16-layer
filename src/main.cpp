@@ -53,7 +53,7 @@ static void Logf(const char* fmt, ...) {
     }
     fputs(buf, out);
     static int pending = 0;
-    if (++pending >= 512 || strstr(buf, "未實作") ||
+    if (++pending >= 64 || strstr(buf, "未實作") ||
         strstr(buf, "停機") || strstr(buf, "MessageBox") ||
         strstr(buf, "SELFTEST") || strstr(buf, "找不到")) {
         fflush(out);
@@ -136,6 +136,18 @@ struct GuestMem {
         InvalidateCache();
     }
     void Free(uint16_t sel) { segs.erase(sel); InvalidateCache(); }
+    // 直接 alias 賦值統一入口：複製 base 並失效 cache，舊版
+    // 直接寫 segs[] 不失效，cache 可能指向舊 backing
+    // （第三十三輪 LView vtable 項被覆寫嫌疑）
+    void AliasTo(uint16_t dst, uint16_t src) {
+        auto it = segs.find(src);
+        if (it == segs.end()) return;
+        segs[dst] = it->second;
+        auto bit = bases.find(src);
+        if (bit != bases.end()) bases[dst] = bit->second;
+        else bases.erase(dst);
+        InvalidateCache();
+    }
     // 建立 alias selector：與原 selector 共用記憶體
     uint16_t Alias(uint16_t sel) {
         auto it = segs.find(sel);
@@ -248,6 +260,10 @@ static std::map<uint16_t, FILE*> g_files;  // Win16 HFILE（與
 // 可用 INT21 讀寫，反之亦然，KLOTSKI sco 根因第二十六輪）
 static int g_dosNextHandle = 5;
 static std::string g_dosBaseDir;  // guest exe 目錄（相對路徑基準）
+// DOS 磁碟/cwd 狀態（第三十三輪 FM：INT21/Dos3Call 共用，
+// 舊 stub AH=19 恆 C、AH=0E 不記狀態，磁碟偵測只有 C 成功）
+static int g_dosDrive = 2;                 // 目前磁碟 0=A,2=C
+static std::map<int, std::string> g_dosCwd;  // per-drive cwd（無前導斜線）
 static std::string ResolveCaseInsensitive(const std::string& p);
 static std::string g_lastFileFail;  // 最近開啟失敗檔案（停機診斷用）
 static void NoteFileFail(const std::string& name) {
@@ -1611,13 +1627,20 @@ static void CpuStep(Cpu& c) {
                 snprintf(buf, sizeof(buf), "guest INT21 AH=4C 結束 AL=%u", al);
                 c.halted = true; c.fault = buf; Logf("[CPU] %s\n", buf); return; }
             case 0x00: c.halted = true; c.fault = "guest INT21 AH=00 結束"; return;
-            case 0x19: c.SetR8(0, 2); return;                 // 目前磁碟 C:
-            case 0x0E: c.SetR8(0, 26); return;                // 磁碟數
-            case 0x47:  // getcwd：成功 AX 必須清 0（WRITE 以 AL 為
-                // 終止字元搜尋字串尾，未清 AL='C' 路徑正規化
-                // 失敗、文件建立回 0、WinMain 退出，第二十一輪）
-                g_mem.Write8(c.DS(), c.SI(), 0);
-                c.AX() = 0; c.cf = false; return;
+            case 0x19: c.SetR8(0, (uint8_t)g_dosDrive); return;
+            case 0x0E: {  // 選磁碟 DL：只接受 C（guest 目錄對映），
+                // 回磁碟數；不存在的磁碟不切換（_chdrive 偵測語意）
+                int dl = c.DX() & 0xFF;
+                if (dl == 2) g_dosDrive = 2;
+                c.SetR8(0, 26); return; }
+            case 0x47: {  // getcwd DL=drive（0=目前）：成功 AX 清 0
+                int drv = (c.DX() & 0xFF) ? (c.DX() & 0xFF) - 1 : g_dosDrive;
+                std::string cwd = g_dosCwd.count(drv) ? g_dosCwd[drv] : "";
+                for (size_t i = 0; i < cwd.size() && i < 63; ++i)
+                    g_mem.Write8(c.DS(), (uint16_t)(c.SI() + i), cwd[i]);
+                g_mem.Write8(c.DS(), (uint16_t)(c.SI() +
+                    std::min<size_t>(cwd.size(), 63)), 0);
+                c.AX() = 0; c.cf = false; return; }
             case 0x2A: { SYSTEMTIME st; GetLocalTime(&st);
                 c.CX() = st.wYear; c.SetR8(6, (uint8_t)st.wMonth);
                 c.SetR8(2, (uint8_t)st.wDay); c.SetR8(0, (uint8_t)st.wDayOfWeek); return; }
@@ -1740,8 +1763,19 @@ static void CpuStep(Cpu& c) {
                 g_dosFiles[c.CX()] = it->second;
                 c.AX() = c.CX(); c.cf = false; return; }
             case 0x68: case 0x5C: c.cf = false; return;  // commit/lock
-            case 0x39: case 0x3A: case 0x3B:  // mkdir/rmdir/chdir：視為成功
+            case 0x39: case 0x3A:  // mkdir/rmdir：視為成功
                 c.cf = false; return;
+            case 0x3B: {  // chdir DS:DX：記 per-drive cwd
+                std::string p = g_mem.ReadStr(c.DS(), c.DX());
+                int drv = g_dosDrive;
+                if (p.size() > 1 && p[1] == ':') {
+                    drv = toupper((unsigned char)p[0]) - 'A';
+                    p = p.substr(2);
+                }
+                while (!p.empty() && (p[0] == '\\' || p[0] == '/'))
+                    p.erase(0, 1);
+                g_dosCwd[drv] = p;
+                c.cf = false; return; }
             case 0x41: {  // delete DS:DX
                 std::string name = g_mem.ReadStr(c.DS(), c.DX());
                 std::string path = name.find(':') == std::string::npos
@@ -2489,6 +2523,28 @@ struct NeModule {
     }
 };
 static NeModule g_ne;  // 主程式模組
+// PSP + 環境區塊（DOS 3+ 格式：環境字串、雙零、count=1、
+// 程式路徑）。VB1 runtime 從模組/PSP 讀 exe 檔名重開表單
+// 資源，空環境使 szPathName 為空跳 File not found（Simon）
+static void SetupPsp() {
+    if (!g_mem.Valid(0x0AB0)) {
+        g_mem.Set(0x0AB0, 0x100);
+        g_mem.Write8(0x0AB0, 0x80, 0);
+        g_mem.Write8(0x0AB0, 0x81, 0);
+    }
+    if (!g_mem.Valid(0x0AB8)) g_mem.Set(0x0AB8, 0x400);
+    g_mem.Write16(0x0AB0, 0x2C, 0x0AB8);
+    std::string p = g_ne.path;
+    for (auto& ch : p) if (ch == '/') ch = '\\';
+    size_t o = 0;
+    const char* env = "PATH=C:\\WINDOWS;C:\\WINDOWS\\SYSTEM";
+    for (const char* e = env; *e; ++e) g_mem.Write8(0x0AB8, o++, *e);
+    g_mem.Write8(0x0AB8, o++, 0);
+    g_mem.Write8(0x0AB8, o++, 0);
+    g_mem.Write16(0x0AB8, o, 1); o += 2;
+    for (char ch : p) g_mem.Write8(0x0AB8, o++, ch);
+    g_mem.Write8(0x0AB8, o, 0);
+}
 // Shrinker self-load：modref handle -> 模組名（EntryAddrProc 分派）
 static std::map<uint16_t, std::string> g_shrinkerModHandles;
 static uint16_t SystemModuleHandle(const std::string& raw);  // 前向宣告
@@ -3185,8 +3241,7 @@ static bool LoadModuleInto(NeModule& mod, const std::string& path,
                 g_mem.Write16(headerSel, e + 4,
                               (uint16_t)(segs[i].flags | 0x0004));
                 // handle+1 為 selector，註冊 alias 共用記憶體
-                g_mem.segs[(uint16_t)(handle + 1)] =
-                    g_mem.segs[handle];
+                g_mem.AliasTo((uint16_t)(handle + 1), handle);
             }
             g_mem.Write16(headerSel, e + 8, handle);
         }
@@ -3269,7 +3324,7 @@ static bool LoadModuleInto(NeModule& mod, const std::string& path,
                 continue;
             }
             if (g_mem.Valid(handle) && !g_mem.Valid(handle + 1))
-                g_mem.segs[(uint16_t)(handle + 1)] = g_mem.segs[handle];
+                g_mem.AliasTo((uint16_t)(handle + 1), handle);
             mod.segSelectors[i] = (uint16_t)(handle + 1);
             Logf("[SHRINKER] seg%d handle=%04X selector=%04X\n",
                  i + 1, handle, mod.segSelectors[i]);
@@ -3919,7 +3974,7 @@ static uint16_t GuestGlobalAlloc(uint16_t flags, uint32_t size) {
     // +8 存取，microman 片頭上半黑根因，第十六輪）
     size_t slots = (std::max<uint32_t>(size, 16) + 0xFFFF) / 0x10000;
     for (size_t i = 0; i < slots; ++i) {
-        g_mem.segs[(uint16_t)(sel + 1 + 8 * i)] = g_mem.segs[sel];
+        g_mem.AliasTo((uint16_t)(sel + 1 + 8 * i), sel);
         g_mem.bases[(uint16_t)(sel + 1 + 8 * i)] = i * 0x10000;
     }
     g_globalBlocks[sel] = {size, 0, flags};
@@ -4877,6 +4932,12 @@ static BOOL FrameShowWindow(HWND frame, int cmd) {
             return wasVisible;
         }
         BOOL r = ShowWindow(frame, cmd == SW_RESTORE ? SW_SHOWNORMAL : cmd);
+        // 顯示當下強制重繪 frame 本體：選單列 strip 先前被 guest
+        // 子視窗覆蓋、LayoutFrameChild 下移後露出的區域，真機 DWM
+        // 不一定送 WM_PAINT（CAS31 選單列缺、工具列有，第三十三輪）
+        LayoutFrameChild(frame);
+        RedrawWindow(frame, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_UPDATENOW);
         // 顯示時拉到最上層：CAS31 主表單顯示後仍被 intro 表單
         // 蓋住（磁碟選擇對話框在 intro 後面點不到）
         SetWindowPos(frame, HWND_TOP, 0, 0, 0, 0,
@@ -5294,6 +5355,19 @@ static uint16_t g_nextDropId = 0x700;
 
 // 音效：waveOut handle 對映與 MCI alias
 static std::map<uint16_t, HWAVEOUT> g_waveOuts;
+// waveOut callback 登記（第三十三輪 Dino Slot：虛擬裝置永遠不送
+// MM_WOM_DONE，guest 等滿 3 秒逾時、動畫 timer 不啟動）
+struct WaveCb { uint32_t callback = 0; uint32_t flags = 0; };
+static std::map<uint16_t, WaveCb> g_waveCbs;
+static void PostWaveDone(uint16_t guest, uint16_t hdrSel, uint16_t hdrOff) {
+    auto it = g_waveCbs.find(guest);
+    if (it == g_waveCbs.end()) return;
+    if ((it->second.flags & 0x00070000) == 0x00010000) {  // CALLBACK_WINDOW
+        HWND h = HostHwnd((uint16_t)it->second.callback);
+        if (h) PostMessageW(h, 0x3BD /*MM_WOM_DONE*/, guest,
+                            ((uint32_t)hdrSel << 16) | hdrOff);
+    }
+}
 static std::map<std::string, MCIDEVICEID> g_mciAliases;
 static std::vector<uint8_t> g_playSoundMem;  // SND_MEMORY 資料保留
 
@@ -5555,17 +5629,32 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         drawOldBmp = (HBITMAP)SelectObject(drawMemDc, drawBmp);
                         BitBlt(drawMemDc, 0, 0, 640, 640, drawParentDc,
                                drawBtnPt.x - 160, drawBtnPt.y - 160, SRCCOPY);
-                        SetViewportOrgEx(drawMemDc, 160, 160, nullptr);
-                        g_drawDcOffset[drawMemDc] = {160, 160};
+                        // 真 Win16：rcItem 為父視窗座標、DC 原點
+                        // 父視窗 client（Brick Breaker 以絕對座標
+                        // 繪工具列；Casino 以 rcItem 繪牌，兩者皆合）
+                        SetViewportOrgEx(drawMemDc,
+                                         160 - drawBtnPt.x,
+                                         160 - drawBtnPt.y, nullptr);
+                        g_drawDcOffset[drawMemDc] = {160 - drawBtnPt.x,
+                                                     160 - drawBtnPt.y};
                         guestDrawDc = drawMemDc;
                     }
                 }
             }
             g_mem.Write16(sel, 12, GuestHdc(guestDrawDc));
-            g_mem.Write16(sel, 14, (uint16_t)dis->rcItem.left);
-            g_mem.Write16(sel, 16, (uint16_t)dis->rcItem.top);
-            g_mem.Write16(sel, 18, (uint16_t)dis->rcItem.right);
-            g_mem.Write16(sel, 20, (uint16_t)dis->rcItem.bottom);
+            if (drawMemDc) {  // rcItem 父視窗座標
+                g_mem.Write16(sel, 14, (uint16_t)drawBtnPt.x);
+                g_mem.Write16(sel, 16, (uint16_t)drawBtnPt.y);
+                g_mem.Write16(sel, 18, (uint16_t)(drawBtnPt.x +
+                    dis->rcItem.right - dis->rcItem.left));
+                g_mem.Write16(sel, 20, (uint16_t)(drawBtnPt.y +
+                    dis->rcItem.bottom - dis->rcItem.top));
+            } else {
+                g_mem.Write16(sel, 14, (uint16_t)dis->rcItem.left);
+                g_mem.Write16(sel, 16, (uint16_t)dis->rcItem.top);
+                g_mem.Write16(sel, 18, (uint16_t)dis->rcItem.right);
+                g_mem.Write16(sel, 20, (uint16_t)dis->rcItem.bottom);
+            }
             g_mem.Write32(sel, 22, (uint32_t)dis->itemData);
         } else if (msg == WM_MEASUREITEM) {
             MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)lp;
@@ -5600,7 +5689,7 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 BitBlt(drawParentDc, drawBtnPt.x - 160, drawBtnPt.y - 160,
                        640, 640, drawMemDc, 0, 0, SRCCOPY);
             if (drawBtnDc)
-                BitBlt(drawBtnDc, -160, -160, 640, 640, drawMemDc, 0, 0,
+                BitBlt(drawBtnDc, 0, 0, 640, 640, drawMemDc, 160, 160,
                        SRCCOPY);
             SelectObject(drawMemDc, drawOldBmp);
             DeleteObject(drawBmp);
@@ -5854,6 +5943,16 @@ struct ApiArgs {
     std::string Str(int i) const {
         uint16_t sel, off;
         FarPtr(i, sel, off);
+        if (!sel) return "";
+        return g_mem.ReadStr(sel, off);
+    }
+    // 類別名：HIWORD=0 為 atom（整數類別名，合法 Win16 語意），
+    // 合成 "#<atom>" 鍵名；舊版讀成空字串，多類別互相覆蓋
+    // （第三十三輪 Block Breaker 六類別全空、主 proc 從未執行）
+    std::string ClassStr(int i) const {
+        uint16_t sel, off;
+        FarPtr(i, sel, off);
+        if (!sel && off) return "#" + std::to_string(off);
         if (!sel) return "";
         return g_mem.ReadStr(sel, off);
     }
@@ -6506,6 +6605,7 @@ static HWND CreateGuestControl(const std::wstring& cls,
             if (id == 1) ctlTitle = L"OK";
             else if (id == 2) ctlTitle = L"Cancel";
             else if (id == 998) ctlTitle = L"Help";
+            else ctlTitle.clear();  // bitmap 型：佔位字不顯示
         }
     }
     DWORD ssType = style & 0x1F;
@@ -6950,7 +7050,8 @@ static uint32_t GuestSendMessage(HWND hwnd, uint16_t msg, uint16_t wp,
                 if (fit != g_childToFrame.end()) {
                     g_frames[fit->second].menu = merged;
                     LayoutFrameChild(fit->second);
-                    InvalidateRect(fit->second, nullptr, FALSE);
+                    RedrawWindow(fit->second, nullptr, nullptr,
+                                 RDW_INVALIDATE | RDW_UPDATENOW);
                 } else if (frame) {
                     SetMenu(frame, BuildHostMenu(merged));
                 }
@@ -7562,7 +7663,7 @@ static HWND CreateDialogFromTemplate(const std::vector<uint8_t>& d,
                                 childDlg ? (WS_CHILD |
                                             (showDlg ? WS_VISIBLE : 0) |
                                             WS_CLIPSIBLINGS)
-                                         : (WS_POPUP |
+                                         : (WS_POPUP | WS_CLIPCHILDREN |
                                             (showDlg ? WS_VISIBLE : 0)),
                                 px, py,
                                 pw + 2 * 3,
@@ -8581,7 +8682,7 @@ static bool DispatchApi7(const std::string& name, const Import& im,
         out = g_mem.Alias(a.Word(0));
         if (!out) {
             uint16_t base = g_mem.Alloc(0x10000);
-            g_mem.segs[(uint16_t)(base + 1)] = g_mem.segs[base];
+            g_mem.AliasTo((uint16_t)(base + 1), base);
             g_mem.bases[(uint16_t)(base + 1)] = 0;
             out = (uint16_t)(base + 1);
         }
@@ -8602,9 +8703,8 @@ static bool DispatchApi7(const std::string& name, const Import& im,
     }
     if (name == "PrestoChangoSelector") {
         ApiArgs a({2, 2});
-        auto it = g_mem.segs.find(a.Word(0));
-        if (it == g_mem.segs.end()) { out = 0; return true; }
-        g_mem.segs[a.Word(1)] = it->second;
+        if (!g_mem.Valid(a.Word(0))) { out = 0; return true; }
+        g_mem.AliasTo(a.Word(1), a.Word(0));
         out = a.Word(1);
         return true;
     }
@@ -9086,16 +9186,34 @@ static bool DispatchApi7(const std::string& name, const Import& im,
             case 0x2F:  // get DTA ES:BX
                 c.ES() = g_dtaSel ? g_dtaSel : 0x0AB0;
                 c.BX() = g_dtaOff; setCarry(false); break;
-            case 0x19:  // 目前磁碟 C:
-                c.SetR8(0, 2); setCarry(false); break;
-            case 0x0E:  // 選磁碟，回磁碟數
-                c.SetR8(0, 26); setCarry(false); break;
+            case 0x19:  // 目前磁碟
+                c.SetR8(0, (uint8_t)g_dosDrive); setCarry(false); break;
+            case 0x0E: {  // 選磁碟 DL：只接受 C，回磁碟數
+                int dl = c.DX() & 0xFF;
+                if (dl == 2) g_dosDrive = 2;
+                c.SetR8(0, 26); setCarry(false); break; }
+            case 0x3B: {  // chdir DS:DX（CRT _chdir 走 Dos3Call）
+                std::string p = g_mem.ReadStr(c.DS(), c.DX());
+                int drv = g_dosDrive;
+                if (p.size() > 1 && p[1] == ':') {
+                    drv = toupper((unsigned char)p[0]) - 'A';
+                    p = p.substr(2);
+                }
+                while (!p.empty() && (p[0] == '\\' || p[0] == '/'))
+                    p.erase(0, 1);
+                g_dosCwd[drv] = p;
+                setCarry(false); break; }
             case 0x36:  // 磁碟空間 DL=drive
                 c.AX() = 8; c.BX() = 0xFFFF; c.CX() = 512;
                 c.DX() = 0xFFFF; setCarry(false); break;
-            case 0x47:  // get cwd DS:SI（不含磁碟/前導斜線）
-                g_mem.Write8(c.DS(), c.SI(), 0);
-                c.AX() = 0x0100; setCarry(false); break;
+            case 0x47: {  // get cwd DS:SI，DL=drive（0=目前）
+                int drv = (c.DX() & 0xFF) ? (c.DX() & 0xFF) - 1 : g_dosDrive;
+                std::string cwd = g_dosCwd.count(drv) ? g_dosCwd[drv] : "";
+                for (size_t i = 0; i < cwd.size() && i < 63; ++i)
+                    g_mem.Write8(c.DS(), (uint16_t)(c.SI() + i), cwd[i]);
+                g_mem.Write8(c.DS(), (uint16_t)(c.SI() +
+                    std::min<size_t>(cwd.size(), 63)), 0);
+                c.AX() = 0; setCarry(false); break; }
             case 0x43: {  // 檔案屬性 AL=0 取/AL=1 設定 DS:DX
                 // 真 DOS：檔案不存在 CF=1 AX=2。舊實作恆成功
                 // 回 archive，Jet 查 .ldb 鎖檔誤判存在而中止
@@ -10129,14 +10247,14 @@ static bool DispatchApi7(const std::string& name, const Import& im,
     }
     if (name == "UnregisterClass") {
         ApiArgs a({4, 2});
-        std::wstring cls = ToWide(a.Str(0));
+        std::wstring cls = ToWide(a.ClassStr(0));
         g_classes.erase(cls);
         out = UnregisterClassW(cls.c_str(), g_inst);
         return true;
     }
     if (name == "CreateWindowEx") {
         ApiArgs a({4, 4, 4, 4, 2, 2, 2, 2, 2, 2, 2, 4});
-        std::wstring wcls = ToWide(a.Str(1));
+        std::wstring wcls = ToWide(a.ClassStr(1));
         std::wstring title = ToWide(a.Str(2));
         DWORD style = a.Dword(3);
         int x = (int16_t)a.Word(4), y = (int16_t)a.Word(5);
@@ -10234,7 +10352,7 @@ static bool DispatchApi7(const std::string& name, const Import& im,
             int fh = (h == CW_USEDEFAULT || w == CW_USEDEFAULT || h <= 0) ? 400 : h;
             HWND frame = CreateWindowExW(
                 0, L"Win31Frame", title.c_str(),
-                WS_POPUP | (style & WS_VISIBLE),
+                WS_POPUP | WS_CLIPCHILDREN | (style & WS_VISIBLE),
                 x, y, fw, fh, nullptr, nullptr, g_inst, nullptr);
             for (int retry = 0; !frame && retry < 30; ++retry) {
                 Sleep(400); PumpHostMessages();
@@ -10296,6 +10414,14 @@ static bool DispatchApi7(const std::string& name, const Import& im,
         }
         if (gc) g_windowClass[hwnd] = gc;
         SubclassStdBase(hwnd, gc);
+        // WS_CHILD 時 hMenu 參數即 child ID（真 Win16 語意）：
+        // MFC RecalcLayout 靠標準 id 辨認 view/toolbar/status，
+        // 舊版不保存，GetDlgCtrlID 全回 0、子視窗永遠 0x0
+        // （第三十三輪 Hanoi view 全白）
+        if ((style & WS_CHILD) && parent) {
+            g_controlId[hwnd] = (int16_t)a.Word(9);
+            SetWindowLongPtrW(hwnd, GWLP_ID, (int16_t)a.Word(9));
+        }
         uint16_t guest = GuestHwnd(hwnd);
         uint16_t menuParam = a.Word(9);
         if (menuParam && g_menus.count(menuParam) && !parent) {
@@ -16167,6 +16293,11 @@ static bool ParseVbForm(const std::vector<uint8_t>& d, VbForm& f) {
                        d[i + 5] == 0x03) {
                 len = d[i + 6];
                 capPos = i + 7;
+            } else if (d[i + 2] == 0x02 && i + 7 < d.size() &&
+                       d[i + 3] == 0x00 && d[i + 4] == 0x03) {
+                // VB2 變體 13 FF 02 00 03 len caption（Achi Register）
+                len = d[i + 5];
+                capPos = i + 6;
             } else if (d[i + 2] == 0x06) {
                 isSepRec = true;
                 capPos = i + 3;
@@ -16267,6 +16398,42 @@ static bool ParseVbForm(const std::vector<uint8_t>& d, VbForm& f) {
             if (e.x == c.x && e.y == c.y && e.text == c.text) dup = true;
         if (!dup) f.controls.push_back(c);
     }
+    // VB2 intrinsic 記錄（第三十三輪 Achi 原始 bytes 證實）：
+    // idx16 04 FF 00 len caption 04 rect16x4（CommandButton/Label）
+    for (size_t i = 2; i + 16 < d.size(); ++i) {
+        if (d[i] != 0x04 || d[i + 1] != 0xFF || d[i + 2] != 0x00)
+            continue;
+        int len = d[i + 3];
+        if (len < 1 || len > 40 || i + 4 + len + 9 > d.size()) continue;
+        if (!VbPrintable(&d[i + 4], len)) continue;
+        size_t q = i + 4 + len;
+        if (d[q] != 0x04) continue;
+        int x = (int16_t)Rd16(d, q + 1), y = (int16_t)Rd16(d, q + 3);
+        int w = (int16_t)Rd16(d, q + 5), h = (int16_t)Rd16(d, q + 7);
+        if (x < 0 || x >= 20000 || y < 0 || y >= 20000 ||
+            w < 100 || w >= 12000 || h < 100 || h >= 8000) continue;
+        VbControl c{"CommandButton", x / 15, y / 15, w / 15, h / 15,
+                    std::string((const char*)&d[i + 4], len)};
+        bool dup = false;
+        for (auto& e : f.controls)
+            if (e.x == c.x && e.y == c.y && e.text == c.text) dup = true;
+        if (!dup) f.controls.push_back(c);
+    }
+    // VB2 Picture 記錄：FF 01 idx16 03 rect16x4（棋盤格佔位框）
+    for (size_t i = 0; i + 13 < d.size(); ++i) {
+        if (d[i] != 0xFF || d[i + 1] != 0x01 || d[i + 4] != 0x03)
+            continue;
+        int x = (int16_t)Rd16(d, i + 5), y = (int16_t)Rd16(d, i + 7);
+        int w = (int16_t)Rd16(d, i + 9), h = (int16_t)Rd16(d, i + 11);
+        if (x < 0 || x >= 20000 || y < 0 || y >= 20000 ||
+            w < 100 || w >= 8000 || h < 100 || h >= 8000) continue;
+        VbControl c{"PictureBox", x / 15, y / 15, w / 15, h / 15, ""};
+        bool dup = false;
+        for (auto& e : f.controls)
+            if (e.x == c.x && e.y == c.y && e.w == c.w && e.h == c.h)
+                dup = true;
+        if (!dup) f.controls.push_back(c);
+    }
     // 標籤文字：FF 00 len text（排除 caption 本身與檔名）
     for (size_t i = 128; i + 4 < d.size(); ++i) {
         if (d[i] != 0xFF || d[i + 1] != 0x00) continue;
@@ -16275,6 +16442,9 @@ static bool ParseVbForm(const std::vector<uint8_t>& d, VbForm& f) {
         if (!VbPrintable(&d[i + 3], len)) continue;
         std::string s((const char*)&d[i + 3], len);
         if (s == f.caption) continue;
+        bool consumed = false;
+        for (auto& e : f.controls) if (e.text == s) consumed = true;
+        if (consumed) continue;
         if (s.find(".FRM") != std::string::npos ||
             s.find(".VBX") != std::string::npos) continue;
         bool dup = false;
@@ -16580,7 +16750,7 @@ static uint32_t DispatchApi(const Import& im) {
         ApiArgs a({2, 4});
         uint32_t size = a.Dword(1);
         uint16_t sel = g_mem.Alloc(size && size < 0x10000 ? size : 0x10000);
-        g_mem.segs[(uint16_t)(sel + 1)] = g_mem.segs[sel];  // handle+1 alias
+        g_mem.AliasTo((uint16_t)(sel + 1), sel);  // handle+1 alias
         // 登記 global block，否則 LoadAppSeg 的 GlobalReAlloc
         // 查不到 handle 會配新 handle，loader 比較不等判定失敗
         g_globalBlocks[sel] = {size ? size : 0x10000, 0, a.Word(0)};
@@ -16655,14 +16825,7 @@ static uint32_t DispatchApi(const Import& im) {
         // C 啟動段靠暫存器取參數（REVERSI 反組譯證實）：
         // AX=hInstance BX=cmdline offset CX=heap DX=nCmdShow
         // SI=hPrevInstance DI=hInstance ES=PSP segment
-        if (!g_mem.Valid(0x0AB0)) {
-            g_mem.Set(0x0AB0, 0x100);  // 假 PSP
-            g_mem.Write8(0x0AB0, 0x80, 0);
-            g_mem.Write8(0x0AB0, 0x81, 0);  // 空 command tail（長度 0，NUL 結尾；寫 CR 會被 CRT 當檔名）
-        }
-        // PSP:2C 環境 segment：空環境（雙零結尾），CRT 掃描不致誤讀
-        if (!g_mem.Valid(0x0AB8)) g_mem.Set(0x0AB8, 0x100);
-        g_mem.Write16(0x0AB0, 0x2C, 0x0AB8);
+        SetupPsp();
         // SS:[000Ah]/[000Ch] stack bottom/min（_chkstk 讀取）：
         // DGROUP 佈局 data|heap|stack，bottom=minAlloc+heap
         if (c.SS()) {
@@ -16824,7 +16987,9 @@ static uint32_t DispatchApi(const Import& im) {
         uint16_t hbr = g_mem.Read16(sel, off + 16);
         uint16_t nameOff = g_mem.Read16(sel, off + 22);
         uint16_t nameSel = g_mem.Read16(sel, off + 24);
-        std::string cls = g_mem.ReadStr(nameSel, nameOff);
+        std::string cls = !nameSel && nameOff
+                              ? "#" + std::to_string(nameOff)
+                              : g_mem.ReadStr(nameSel, nameOff);
         std::wstring wcls = ToWide(cls);
         GuestClass gc;
         gc.wndProcSel = procSel;
@@ -16885,7 +17050,7 @@ static uint32_t DispatchApi(const Import& im) {
     if (name == "CreateWindow") {
         // class, title, style(dword), x,y,w,h, parent, menu, inst, param
         ApiArgs a({4, 4, 4, 2, 2, 2, 2, 2, 2, 2, 4});
-        std::wstring wcls = ToWide(a.Str(0));
+        std::wstring wcls = ToWide(a.ClassStr(0));
         std::wstring title = ToWide(a.Str(1));
         DWORD style = a.Dword(2);
         int x = (int16_t)a.Word(3), y = (int16_t)a.Word(4);
@@ -16989,7 +17154,7 @@ static uint32_t DispatchApi(const Import& im) {
                 x = 0; y = 0; fw = 800; fh = 600;
             }
             HWND frame = CreateWindowExW(0, L"Win31Frame", title.c_str(),
-                                         WS_POPUP |
+                                         WS_POPUP | WS_CLIPCHILDREN |
                                              (style & WS_VISIBLE),
                                          x, y, fw, fh, parent, nullptr,
                                          g_inst, nullptr);
@@ -17079,6 +17244,10 @@ static uint32_t DispatchApi(const Import& im) {
         }
         if (gc) g_windowClass[hwnd] = gc;
         SubclassStdBase(hwnd, gc);
+        if ((style & WS_CHILD) && parent) {
+            g_controlId[hwnd] = (int16_t)a.Word(8);
+            SetWindowLongPtrW(hwnd, GWLP_ID, (int16_t)a.Word(8));
+        }
         uint16_t guest = GuestHwnd(hwnd);
         uint16_t menuParam = a.Word(8);
         if (!menuParam && gc && (gc->menuSel || gc->menuOff)) {
@@ -17251,6 +17420,9 @@ static uint32_t DispatchApi(const Import& im) {
         updating.insert(h);
         auto fit = g_childToFrame.find(h);
         if (fit != g_childToFrame.end()) UpdateWindow(fit->second);
+        // 自繪子視窗首次 paint（FM 雙欄）：RDW_ALLCHILDREN
+        RedrawWindow(h, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
         BOOL r = UpdateWindow(h);
         updating.erase(h);
         return r;
@@ -17620,7 +17792,7 @@ static uint32_t DispatchApi(const Import& im) {
         it->second.lockCount++;
         // 回傳奇數 selector（handle+1，VB GrowHeap parity 檢查）
         if (!g_mem.Valid((uint16_t)(h + 1)) && g_mem.Valid(h))
-            g_mem.segs[(uint16_t)(h + 1)] = g_mem.segs[h];
+            g_mem.AliasTo((uint16_t)(h + 1), h);
         return (uint32_t)(h | 1) << 16;
     }
     if (name == "GlobalUnlock") {
@@ -18410,7 +18582,28 @@ static uint32_t DispatchApi(const Import& im) {
         if (cmd && h) PostMessageW(h, WM_COMMAND, cmd, 0);
         return cmd ? 1 : 0;
     }
-    if (name == "DrawMenuBar") { ApiArgs a({2}); return 1; }
+    if (name == "DrawMenuBar") {
+        // 真語意：重繪選單列。舊版 no-op，Wine 靠其他 invalidate
+        // 恰好重繪、真機 DWM 只重繪 invalid region，CAS31 選單列
+        // 文字不出（第三十三輪真機回報，工具列圖示有、選單列缺）
+        ApiArgs a({2});
+        HWND h = HostHwnd(a.Word(0));
+        auto fit = g_childToFrame.find(h);
+        HWND frame = fit != g_childToFrame.end() ? fit->second : h;
+        if (frame && g_frames.count(frame)) {
+            LayoutFrameChild(frame);
+            RedrawWindow(frame, nullptr, nullptr,
+                         RDW_INVALIDATE | RDW_UPDATENOW);
+            Logf("[MENU] DrawMenuBar guest=%04X menu=%04X items=%d\n",
+                 a.Word(0), g_frames[frame].menu,
+                 g_menus.count(g_frames[frame].menu)
+                     ? (int)g_menus[g_frames[frame].menu].items.size()
+                     : -1);
+        } else if (h) {
+            DrawMenuBar(h);
+        }
+        return 1;
+    }
     // --- USER 對話框 ---
     if (name == "DialogBox" || name == "DialogBoxParam" ||
         name == "CreateDialog" || name == "CreateDialogParam") {
@@ -18499,6 +18692,10 @@ static uint32_t DispatchApi(const Import& im) {
         ApiArgs a({2, 2});
         HWND parent = HostHwnd(a.Word(0));
         HWND ctl = parent ? GetDlgItem(parent, (int16_t)a.Word(1)) : nullptr;
+        if (!ctl && parent)
+            for (auto& kv : g_controlId)
+                if (kv.second == (int16_t)a.Word(1) &&
+                    GetParent(kv.first) == parent) { ctl = kv.first; break; }
         return GuestHwnd(ctl);
     }
     if (name == "SetDlgItemText" || name == "GetDlgItemText") {
@@ -18610,7 +18807,8 @@ static uint32_t DispatchApi(const Import& im) {
         ApiArgs a({2});
         HWND h = HostHwnd(a.Word(0));
         auto it = g_controlId.find(h);
-        return it == g_controlId.end() ? 0 : (uint16_t)it->second;
+        if (it != g_controlId.end()) return (uint16_t)it->second;
+        return h ? (uint16_t)GetDlgCtrlID(h) : 0;
     }
     if (name == "InvalidateRect") {
         ApiArgs a({2, 4, 2});
@@ -20900,7 +21098,7 @@ static uint32_t DispatchApi(const Import& im) {
     // --- 第五輪：USER 類別/座標補強 ---
     if (name == "GetClassInfo") {
         ApiArgs a({2, 4, 4});
-        std::wstring cls = ToWide(a.Str(1));
+        std::wstring cls = ToWide(a.ClassStr(1));
         uint16_t sel, off; a.FarPtr(2, sel, off);
         auto it = g_classes.find(cls);
         WNDCLASSW hostWc{};
@@ -21219,12 +21417,14 @@ static uint32_t DispatchApi(const Import& im) {
             // 虛擬播放裝置（第二十輪，無聲明標）
             uint16_t guest = g_nextHandle++;
             g_waveOuts[guest] = nullptr;
+            g_waveCbs[guest] = {a.Dword(3), a.Dword(5)};
             if (hSel) g_mem.Write16(hSel, hOff, guest);
             Logf("[MM] waveOutOpen 虛擬裝置 guest=%04X\n", guest);
             return MMSYSERR_NOERROR;
         }
         uint16_t guest = g_nextHandle++;
         g_waveOuts[guest] = wave;
+        g_waveCbs[guest] = {a.Dword(3), a.Dword(5)};
         if (hSel) g_mem.Write16(hSel, hOff, guest);
         return MMSYSERR_NOERROR;
     }
@@ -21238,7 +21438,10 @@ static uint32_t DispatchApi(const Import& im) {
             if (sel) {
                 uint32_t fl = g_mem.Read32(sel, (uint16_t)(off + 16));
                 if (name == "waveOutPrepareHeader") fl |= WHDR_PREPARED;
-                if (name == "waveOutWrite") fl |= WHDR_DONE;
+                if (name == "waveOutWrite") {
+                    fl |= WHDR_DONE;
+                    PostWaveDone(a.Word(0), sel, off);
+                }
                 if (name == "waveOutUnprepareHeader") fl &= ~WHDR_PREPARED;
                 g_mem.Write32(sel, (uint16_t)(off + 16), fl);
             }
@@ -21292,6 +21495,7 @@ static uint32_t DispatchApi(const Import& im) {
                                   sizeof(WAVEHDR));
         Logf("[MM] waveOutWrite len=%lu -> %u\n",
              hit->second->hdr.dwBufferLength, r);
+        if (r == MMSYSERR_NOERROR) PostWaveDone(a.Word(0), sel, off);
         return r;
     }
     if (name == "waveOutReset" || name == "waveOutClose") {
@@ -24905,13 +25109,7 @@ int main(int argc, char** argv) {
     // 入口 ES=PSP（SDK 規格）：MS CRT 在 InitTask 前就從
     // ES:0081 讀 command tail，ES=DGROUP 會把 DGROUP 字串
     // 當檔名（TEXTMAN 檔名亂碼根因，第十一輪）
-    if (!g_mem.Valid(0x0AB0)) {
-        g_mem.Set(0x0AB0, 0x100);
-        g_mem.Write8(0x0AB0, 0x80, 0);
-        g_mem.Write8(0x0AB0, 0x81, 0);
-        if (!g_mem.Valid(0x0AB8)) g_mem.Set(0x0AB8, 0x100);
-        g_mem.Write16(0x0AB0, 0x2C, 0x0AB8);
-    }
+    SetupPsp();
     c.ES() = 0x0AB0;
     if (g_ne.stackSeg >= 1 && g_ne.stackSeg <= (int)g_ne.segSelectors.size()) {
         c.SS() = g_ne.segSelectors[g_ne.stackSeg - 1];
