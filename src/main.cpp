@@ -272,6 +272,33 @@ static std::string MapGuestWritePath(const std::string& rawPath) {
     for (auto& ch : guestDir) if (ch == '\\') ch = '/';
     if (guestDir.empty()) return rawPath;
     if (guestDir.back() != '/') guestDir += '/';
+    // guest 路徑可能是宿主相對路徑被加上磁碟代號
+    // （GetModuleFileName 回宿主路徑、guest 組成
+    // C:\samples\...\AHU\39F\INSTALL.RO，第二十七輪
+    // CAS31 File not found）：stripped 本身或與 exe
+    // 祖先目錄拼接後存在就直接用，不再當根目錄佈局
+    // 鏡像建立錯誤目錄。
+    {
+        std::vector<std::string> cand;
+        cand.push_back(stripped);
+        std::string dir = guestDir;
+        for (int up = 0; up < 6; ++up) {
+            cand.push_back(dir + stripped);
+            std::string d = dir;
+            if (!d.empty() && d.back() == '/') d.pop_back();
+            size_t p = d.find_last_of('/');
+            if (p == std::string::npos) break;
+            dir = d.substr(0, p + 1);
+        }
+        for (auto& c : cand) {
+            if (GetFileAttributesW(ToWide(c).c_str()) !=
+                INVALID_FILE_ATTRIBUTES) {
+                Logf("[FILE] 絕對路徑對映 %s -> %s\n",
+                     rawPath.c_str(), c.c_str());
+                return c;
+            }
+        }
+    }
     size_t sl = stripped.find('/');
     if (sl == std::string::npos) return guestDir + stripped;
     std::string first = stripped.substr(0, sl);
@@ -3304,30 +3331,40 @@ static NeModule* LoadGuestDll(const std::string& nameOrPath, std::string& err) {
         // ENVIRO 子目錄（exe 在 CODE，ENVIRO 為兄弟目錄），
         // 真 Win3.1 搜尋順序找不到就降級 VB 表單子集、控制項
         // 幾乎沒繪出。通用 fallback：標準順序全失敗後，才遞迴
-        // exe 目錄子資料夾、再上一層目錄子資料夾（深度 3、
-        // 目錄數上限防爆），大小寫不敏感比對檔名。
+        // exe 目錄子資料夾、再上一層目錄子資料夾（目錄數
+        // 上限防爆），大小寫不敏感比對檔名。
+        // 第二十七輪：改「路徑距離」預算（往上爬層數＋往下
+        // 降層數 <= 3）。舊版爬 3 層又各降 3 層，會撿到
+        // 樹內其他程式的 VBRUN（DUCKHUNT 撿到 cas31 的
+        // VBRUN300 後缺 MCI.VBX 跳錯誤框、Scribble 撿到
+        // lifegen 的 VBRUN100 跳啟動表單錯誤，皆失去降級
+        // 表單子集）。距離預算保留 CAS31 佈局 A（CODE 與
+        // ENVIRO 兄弟，距離 2）與佈局 B（ENVIRO 在上兩層，
+        // 距離 3），排除跨程式樹深處的 runtime（距離 4-5）。
         std::vector<std::string> wantNames;
         wantNames.push_back(UpperStr(fileName));
         if (UpperStr(fileName) != base + ".DLL")
             wantNames.push_back(base + ".DLL");
-        std::vector<std::string> roots;
-        roots.push_back(mainDir);
+        // roots: (目錄, 允許下降深度)；爬越遠降越淺
+        std::vector<std::pair<std::string, int>> roots;
+        roots.push_back({mainDir, 3});
         {
-            // exe 在 CODE、runtime 在兄弟 ENVIRO（同層或上兩層）
             std::string d = mainDir;
-            for (int up = 0; up < 3; ++up) {
+            for (int up = 1; up <= 3; ++up) {
                 if (!d.empty() && (d.back() == '/' || d.back() == '\\'))
                     d.pop_back();
                 size_t s2 = d.find_last_of("\\/");
                 if (s2 == std::string::npos) break;
                 d = d.substr(0, s2 + 1);
-                roots.push_back(d);
+                roots.push_back({d, 3 - up});
             }
         }
         int dirBudget = 512;
+        int maxDepth = 3;
         std::function<void(const std::string&, int)> searchDir =
             [&](const std::string& dir, int depth) {
-                if (!found.empty() || depth > 3 || dirBudget-- <= 0)
+                if (!found.empty() || depth > maxDepth ||
+                    dirBudget-- <= 0)
                     return;
                 std::string pat = dir;
                 if (!pat.empty() && pat.back() != '/' && pat.back() != '\\')
@@ -3355,7 +3392,8 @@ static NeModule* LoadGuestDll(const std::string& nameOrPath, std::string& err) {
                 }
             };
         for (auto& root : roots) {
-            searchDir(root, 0);
+            maxDepth = root.second;
+            searchDir(root.first, 0);
             if (!found.empty()) break;
         }
         if (!found.empty())
@@ -4022,6 +4060,14 @@ static uint16_t CurrentLocalHeap(bool& perSeg) {
 }
 static uint16_t g_mainHandleNext = 0;
 static std::vector<uint16_t> g_mainFreeSlots;
+// movable handle slot 2 bytes（第二十七輪）：slot 只物化
+// word@[handle]=block offset（VBRUN 直接解 handle 的證據
+// 只有 word），lock count 改 host 端 g_localLockCount 保存、
+// LocalFlags 回傳，不再寫 guest handle+2 lock byte。真
+// Win16 handle table entry 為 4 bytes，本層表示較省約
+// 2 bytes/handle，明標偏差；CAS31 主表單 heap 存活資料
+// 60.4KB 本身放得下 64K segment，4-byte slot 4KB 使其
+// 爆出跳 Out of memory。
 static uint16_t AllocHandleSlot(uint16_t heapSel, bool perSeg) {
     uint16_t slot = 0;
     if (perSeg) {
@@ -4030,8 +4076,8 @@ static uint16_t AllocHandleSlot(uint16_t heapSel, bool perSeg) {
             slot = heap.freeSlots.back();
             heap.freeSlots.pop_back();
         } else {
-            if (heap.handleNext < heap.next + 4) return 0;
-            heap.handleNext -= 4;
+            if (heap.handleNext < heap.next + 2) return 0;
+            heap.handleNext -= 2;
             slot = heap.handleNext;
         }
     } else {
@@ -4041,14 +4087,14 @@ static uint16_t AllocHandleSlot(uint16_t heapSel, bool perSeg) {
         } else {
             if (!g_mainHandleNext)
                 g_mainHandleNext = (uint16_t)g_localHeapCeiling;
-            if (g_mainHandleNext < g_localHeapNext + 4) return 0;
-            g_mainHandleNext -= 4;
+            if (g_mainHandleNext < g_localHeapNext + 2) return 0;
+            g_mainHandleNext -= 2;
             slot = g_mainHandleNext;
         }
     }
-    if (g_mem.Size(heapSel) < (size_t)slot + 4)
-        g_mem.Resize(heapSel, std::max<size_t>(slot + 4, 0x10000));
-    for (int i = 0; i < 4; ++i)
+    if (g_mem.Size(heapSel) < (size_t)slot + 2)
+        g_mem.Resize(heapSel, std::max<size_t>(slot + 2, 0x10000));
+    for (int i = 0; i < 2; ++i)
         g_mem.Write8(heapSel, (uint16_t)(slot + i), 0);
     return slot;
 }
@@ -4080,7 +4126,6 @@ static uint16_t GuestLocalAlloc(uint16_t flags, uint16_t size) {
         return 0;
     }
     g_mem.Write16(heapSel, handle, block);
-    g_mem.Write8(heapSel, (uint16_t)(handle + 2), 0);
     g_localHandles[{heapSel, handle}] = block;
     g_localMovable.insert({heapSel, handle});
     g_localLockCount[{heapSel, handle}] = 0;
@@ -4944,11 +4989,11 @@ static std::map<HWND, MdiClientInfo> g_mdiClients;    // client -> info
 static std::map<HWND, HWND> g_mdiChildClient;         // MDI child -> client
 static std::map<HWND, HWND> g_mdiFrameClient;         // guest frame -> client
 
-static void MdiActivate(HWND client, HWND child) {
+static void MdiActivate(HWND client, HWND child, bool force = false) {
     auto it = g_mdiClients.find(client);
     if (it == g_mdiClients.end() || !child) return;
     HWND prev = it->second.active;
-    if (prev == child) {  // 已啟用：避免 WM_CHILDACTIVATE 遞迴
+    if (prev == child && !force) {  // 已啟用：避免遞迴
         SetWindowPos(child, HWND_TOP, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         return;
@@ -4958,7 +5003,11 @@ static void MdiActivate(HWND client, HWND child) {
          GuestHwnd(prev));
     SetWindowPos(child, HWND_TOP, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    SetFocus(child);
+    // 不 SetFocus(child)：宿主 focus 會觸發 frame WM_ACTIVATE，
+    // 在 VB 子表單載入途中把目前表單語境切回 MDI frame，
+    // 控制項全配進 MDI heap（CAS31 第二十七輪）。真
+    // MDICLIENT 啟用不經宿主 focus 啟用 frame；焦點由
+    // guest 自己 SetFocus 管理。
     // WM_MDIACTIVATE 送給新舊子視窗（Win16: wParam=deactivate,
     // lParam=activate），直接回呼 guest 程序
     for (HWND target : {prev, child}) {
@@ -4988,9 +5037,15 @@ static HWND MdiCreateChild(HWND client, const std::wstring& cls,
         w = std::max(160, (int)rc.right - 120);
         h = std::max(120, (int)rc.bottom - 100);
     }
-    DWORD hostStyle = WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN |
+    // WS_VISIBLE 依 guest style：無 visible 建立的 MDI 子視窗
+    // 宿主也不可見，guest ShowWindow 才觸發 WM_SHOWWINDOW
+    // （VB MDI 子表單控制項載入靠此切換表單 heap 語境；
+    // 宿主先可見使 ShowWindow 成 no-op，控制項全配進 MDI
+    // heap 撞 64K，CAS31 第二十七輪）
+    DWORD hostStyle = WS_CHILD | WS_CLIPCHILDREN |
                       WS_CAPTION | WS_SYSMENU | WS_THICKFRAME |
                       WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPSIBLINGS;
+    if (style & WS_VISIBLE) hostStyle |= WS_VISIBLE;
     if (style & WS_HSCROLL) hostStyle |= WS_HSCROLL;
     if (style & WS_VSCROLL) hostStyle |= WS_VSCROLL;
     GuestClass* gc = nullptr;
@@ -5015,7 +5070,15 @@ static HWND MdiCreateChild(HWND client, const std::wstring& cls,
                      x, y, w, h, GuestHwnd(client), 0, param,
                      cls, title, child);
     }
-    ShowWindow(child, SW_SHOW);
+    Logf("[MDI] MdiCreateChild guest=%04X style=%08X\n", guest,
+         (unsigned)style);
+    // 真 MDICLIENT 語意：WM_MDICREATE 建立即啟用（送
+    // WM_MDIACTIVATE），但宿主可見性依 style：無 WS_VISIBLE
+    // 時宿主隱藏，guest ShowWindow 才顯示並強制再啟用
+    // （第二十七輪 CAS31：宿主先可見使 ShowWindow 成
+    // no-op、不送 WM_SHOWWINDOW，VB 子表單控制項載入
+    // 語境停在 MDI frame，heap 撞 64K）。
+    if (style & WS_VISIBLE) ShowWindow(child, SW_SHOW);
     MdiActivate(client, child);
     return child;
 }
@@ -5470,6 +5533,15 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     // Win16: wParam=id, lParam=MAKELONG(guestHwnd,code)
                     guestWp = LOWORD(wp);
                     guestLp = MAKELONG(GuestHwnd((HWND)lp), HIWORD(wp));
+                }
+                if (msg == WM_ACTIVATE) {
+                    // Win16 lParam=啟用/停用對方 guest hwnd；
+                    // 宿主 HWND 未翻譯會讓 guest 誤判表單
+                    // （第二十七輪 CAS31 MDI 目前表單調查）
+                    guestLp = lp ? GuestHwnd((HWND)lp) : 0;
+                }
+                if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) {
+                    guestWp = wp ? GuestHwnd((HWND)wp) : 0;
                 }
                 if (msg == WM_HSCROLL || msg == WM_VSCROLL) {
                     // Win32: wParam=MAKELONG(code,pos), lParam=scrollbar
@@ -6171,9 +6243,16 @@ static LRESULT CALLBACK GroupBoxProc(HWND hwnd, UINT msg, WPARAM wp,
         TextOutW(dc, 8, 0, text, (int)wcslen(text));
         SelectObject(dc, oldFont);
         EndPaint(hwnd, &ps);
-        // 整面填底可能蓋住框內控制項（Big Clock BorRadio
-        // 空白，第二十六輪）：重繪重疊兄弟（比照 StaticFrame）
+        // 第二十七輪根因：建立時 SetWindowPos(HWND_BOTTOM)
+        // 在父視窗未顯示時未生效（Wine 實測 groupbox 仍在
+        // z-order 最上層，框內 BorRadio 被整面填底蓋住、
+        // WS_CLIPSIBLINGS 使其重繪被裁掉、點擊被 groupbox
+        // 吃掉無 WM_COMMAND）。paint 時父已顯示，再沉底
+        // 一次（NOREDRAW 防重繪迴圈），再重繪重疊兄弟。
         if (GetParent(hwnd)) {
+            SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                             SWP_NOREDRAW);
             RECT fr; GetWindowRect(hwnd, &fr);
             for (HWND sib = GetWindow(GetParent(hwnd), GW_CHILD); sib;
                  sib = GetWindow(sib, GW_HWNDNEXT)) {
@@ -16886,15 +16965,35 @@ static uint32_t DispatchApi(const Import& im) {
             BringWindowToTop(top);
             SetForegroundWindow(top);
         }
+        // MDI 子視窗顯示=啟用（真 MDICLIENT 語意，第二十七輪）；
+        // 由隱藏轉顯示時強制再送 WM_MDIACTIVATE（r=原可見性）
+        if (a.Word(1) != SW_HIDE) {
+            auto mcit = g_mdiChildClient.find(h);
+            if (mcit != g_mdiChildClient.end())
+                MdiActivate(mcit->second, h, !r);
+        }
         return r;
     }
     if (name == "UpdateWindow") {
         ApiArgs a({2});
         HWND h = HostHwnd(a.Word(0));
         if (!h) return 0;
+        Logf("[WIN] UpdateWindow guest=%04X visible=%d\n",
+             a.Word(0), IsWindowVisible(h) ? 1 : 0);
+        // 同視窗 UpdateWindow 重入保護：guest paint 用
+        // GetDC 而非 BeginPaint 時 update region 不清除，
+        // paint 中 Invalidate+Update 會無限遞迴送
+        // WM_PAINT（CAS31 第二十七輪子表單載入卡死）。
+        // 真 Windows BeginPaint 清 region 後不會重送；
+        // 重入時直接回 TRUE，region 留待下次 paint。
+        static std::set<HWND> updating;
+        if (updating.count(h)) return 1;
+        updating.insert(h);
         auto fit = g_childToFrame.find(h);
         if (fit != g_childToFrame.end()) UpdateWindow(fit->second);
-        return UpdateWindow(h);
+        BOOL r = UpdateWindow(h);
+        updating.erase(h);
+        return r;
     }
     if (name == "DestroyWindow") {
         ApiArgs a({2});
@@ -16983,6 +17082,8 @@ static uint32_t DispatchApi(const Import& im) {
             std::wstring t = ToWide(g_mem.ReadStr(sSel, sOff));
             return SendMessageW(h, WM_SETTEXT, 0, (LPARAM)t.c_str()) != 0;
         }
+        Logf("[MSG] PostMessage guest=%04X msg=%04X wp=%04X lp=%08X\n",
+             a.Word(0), a.Word(1), a.Word(2), a.Dword(3));
         return PostMessageW(h, a.Word(1), wp, (LPARAM)a.Dword(3));
     }
     if (name == "SendMessage") {
@@ -17314,6 +17415,21 @@ static uint32_t DispatchApi(const Import& im) {
     }
     if (name == "LocalAlloc") {
         ApiArgs a({2, 2});
+        // 診斷（第二十七輪 CAS31 heap 歸屬）：呼叫者 return
+        // address 在 SS:SP（IP）/SS:SP+2（CS），DS 決定 heap
+        Logf("[MEM] LocalAlloc caller=%04X:%04X DS=%04X flags=%04X "
+             "size=%u stack=%04X %04X %04X %04X %04X %04X %04X %04X\n",
+             g_mem.Read16(g_cpu.SS(), (uint16_t)(g_cpu.SP() + 2)),
+             g_mem.Read16(g_cpu.SS(), g_cpu.SP()), g_cpu.DS(),
+             a.Word(0), a.Word(1),
+             g_mem.Read16(g_cpu.SS(), (uint16_t)(g_cpu.SP() + 4)),
+             g_mem.Read16(g_cpu.SS(), (uint16_t)(g_cpu.SP() + 6)),
+             g_mem.Read16(g_cpu.SS(), (uint16_t)(g_cpu.SP() + 8)),
+             g_mem.Read16(g_cpu.SS(), (uint16_t)(g_cpu.SP() + 10)),
+             g_mem.Read16(g_cpu.SS(), (uint16_t)(g_cpu.SP() + 12)),
+             g_mem.Read16(g_cpu.SS(), (uint16_t)(g_cpu.SP() + 14)),
+             g_mem.Read16(g_cpu.SS(), (uint16_t)(g_cpu.SP() + 16)),
+             g_mem.Read16(g_cpu.SS(), (uint16_t)(g_cpu.SP() + 18)));
         return GuestLocalAlloc(a.Word(0), a.Word(1));
     }
     if (name == "LocalFree") {
@@ -17350,9 +17466,7 @@ static uint32_t DispatchApi(const Import& im) {
         uint16_t heapSel = CurrentLocalHeap(perSeg);
         auto key = std::make_pair(heapSel, a.Word(0));
         if (g_localMovable.count(key)) {
-            int lc = ++g_localLockCount[key];
-            g_mem.Write8(heapSel, (uint16_t)(a.Word(0) + 2),
-                         (uint8_t)std::min(lc, 255));
+            ++g_localLockCount[key];
         }
         return LocalHandleResolve(heapSel, a.Word(0));
     }
@@ -17363,8 +17477,6 @@ static uint32_t DispatchApi(const Import& im) {
         auto key = std::make_pair(heapSel, a.Word(0));
         if (g_localMovable.count(key) && g_localLockCount[key] > 0) {
             int lc = --g_localLockCount[key];
-            g_mem.Write8(heapSel, (uint16_t)(a.Word(0) + 2),
-                         (uint8_t)std::min(lc, 255));
             return lc > 0 ? 1 : 0;
         }
         return 0;
@@ -17573,25 +17685,29 @@ static uint32_t DispatchApi(const Import& im) {
             }
             if (!f) {
                 // 子資料夾遞迴 fallback（同 DLL 搜尋）：VBX 在
-                // 兄弟 ENVIRO 目錄（CAS31 SPREAD20.VBX）
+                // 兄弟 ENVIRO 目錄（CAS31 SPREAD20.VBX）。
+                // 第二十七輪同改路徑距離預算（爬＋降 <= 3），
+                // 避免撿到樹內其他程式的同名檔。
                 size_t bs = origPath.find_last_of('/');
                 std::string base = bs == std::string::npos
                                        ? origPath
                                        : origPath.substr(bs + 1);
-                std::vector<std::string> roots;
+                std::vector<std::pair<std::string, int>> roots;
                 std::string d = guestDir;
-                roots.push_back(d);
-                for (int up = 0; up < 3; ++up) {
+                roots.push_back({d, 3});
+                for (int up = 1; up <= 3; ++up) {
                     if (!d.empty() && d.back() == '/') d.pop_back();
                     size_t p = d.find_last_of('/');
                     if (p == std::string::npos) break;
                     d = d.substr(0, p + 1);
-                    roots.push_back(d);
+                    roots.push_back({d, 3 - up});
                 }
                 int budget = 512;
+                int maxDepth = 3;
                 std::function<void(const std::string&, int)> srch =
                     [&](const std::string& dir, int depth) {
-                        if (f || depth > 3 || budget-- <= 0) return;
+                        if (f || depth > maxDepth || budget-- <= 0)
+                            return;
                         WIN32_FIND_DATAW fd{};
                         HANDLE hh = FindFirstFileW(
                             ToWide(dir + "*").c_str(), &fd);
@@ -17616,7 +17732,8 @@ static uint32_t DispatchApi(const Import& im) {
                         }
                     };
                 for (auto& r : roots) {
-                    srch(r, 0);
+                    maxDepth = r.second;
+                    srch(r.first, 0);
                     if (f) break;
                 }
                 if (f)
@@ -18194,8 +18311,11 @@ static uint32_t DispatchApi(const Import& im) {
         HWND h = HostHwnd(a.Word(0));
         if (!h) return 0;
         auto it = g_controlParent.find(h);
-        if (it != g_controlParent.end()) return GuestHwnd(it->second);
-        return GuestHwnd(GetParent(h));
+        uint16_t r = it != g_controlParent.end()
+                         ? GuestHwnd(it->second)
+                         : GuestHwnd(GetParent(h));
+        Logf("[WIN] GetParent guest=%04X -> %04X\n", a.Word(0), r);
+        return r;
     }
     if (name == "GetDlgCtrlID") {
         ApiArgs a({2});
@@ -19896,8 +20016,14 @@ static uint32_t DispatchApi(const Import& im) {
                            (isLong ? ((uint32_t)extra[index + 2] << 16) |
                                          ((uint32_t)extra[index + 3] << 24)
                                    : 0);
-            if (!isSet) return cur;
+            if (!isSet) {
+                Logf("[WIN] GetWindow%s guest=%04X index=%d -> %08X\n",
+                     isLong ? "Long" : "Word", a.Word(0), index, cur);
+                return cur;
+            }
             uint32_t value = isLong ? a.Dword(2) : a.Word(2);
+            Logf("[WIN] SetWindow%s guest=%04X index=%d value=%08X\n",
+                 isLong ? "Long" : "Word", a.Word(0), index, value);
             extra[index] = value & 0xFF;
             extra[index + 1] = (value >> 8) & 0xFF;
             if (isLong) {
@@ -20507,6 +20633,8 @@ static uint32_t DispatchApi(const Import& im) {
             cls = buf;
         }
         std::string text = FromWide(cls);
+        Logf("[WIN] GetClassName guest=%04X -> %s\n", a.Word(0),
+             text.c_str());
         if (sel) WriteGuestStr(sel, off, text, a.Word(2));
         return (uint32_t)text.size();
     }

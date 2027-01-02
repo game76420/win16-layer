@@ -1,4 +1,4 @@
-# Win16 轉換層（第二十六輪）
+# Win16 轉換層（第二十七輪）
 
 讓 16 位元 Windows 3.1（NE 格式）exe 在 Windows 11 上透過轉換層開出真視窗。
 64 位元 Windows 沒有 NTVDM、CPU long mode 也沒有 VM86，所以走
@@ -581,9 +581,9 @@ _hread 跨段＋readDib memcpy（microman 片頭底半正確、
 ![Hearts](screenshots/hearts_click.png)
 ![Casino BlackJack](screenshots/casino_click.png)
 
-## 相容性（第二十六輪）
+## 相容性（第二十七輪）
 
-61 支真實 Win3.1 樣本（Internet Archive 免費/共享軟體）實測：通過 55、部分 6、失敗 0。
+61 支真實 Win3.1 樣本（Internet Archive 免費/共享軟體）實測：通過 57、部分 4、失敗 0。
 部分通過含 VB p-code 未執行（表單渲染子集）、樣本缺檔等，詳見 Release 說明。
 僅 Wine 驗證，實體 Windows 11 待使用者實測。
 
