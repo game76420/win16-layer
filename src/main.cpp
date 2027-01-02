@@ -1024,7 +1024,7 @@ static void FpuStep(Cpu& c, uint8_t op, int segOverride, bool addr32,
                         c.FpuPop(); c.FpuSetSt(0, r); return;
                     }
                     case 2:  // FPTAN
-                        c.FpuSetSt(0, tan(s)); c.FpuPush(1.0); return;
+                        c.fpuSw &= ~0x0400; c.FpuSetSt(0, tan(s)); c.FpuPush(1.0); return;
                     case 3: {  // FPATAN
                         double r = atan2(c.FpuSt(1), s);
                         c.FpuPop(); c.FpuSetSt(0, r); return;
@@ -1036,8 +1036,17 @@ static void FpuStep(Cpu& c, uint8_t op, int segOverride, bool addr32,
                         c.FpuPush(frac * 2.0);
                         return;
                     }
-                    case 5:  // FPREM1
-                        c.FpuSetSt(0, remainder(s, c.FpuSt(1))); return;
+                    case 5: {  // FPREM1（第三十二輪：完成時 C2=0、
+                               // C0/C1/C3=商數低三位；不清 C2 則
+                               // guest fstsw/sahf/jp 迴圈永不結束）
+                        double t1 = c.FpuSt(1);
+                        long long q = t1 ? (long long)nearbyint(s / t1) : 0;
+                        c.fpuSw &= ~0x4700;
+                        if (q & 4) c.fpuSw |= 0x0100;
+                        if (q & 1) c.fpuSw |= 0x0200;
+                        if (q & 2) c.fpuSw |= 0x4000;
+                        c.FpuSetSt(0, remainder(s, t1)); return;
+                    }
                     case 6: {  // FDECSTP（堆疊指標遞減，近似旋轉）
                         double last = c.fpu[7];
                         for (int k = 7; k > 0; --k) c.fpu[k] = c.fpu[k - 1];
@@ -1056,14 +1065,22 @@ static void FpuStep(Cpu& c, uint8_t op, int segOverride, bool addr32,
             }
             if (ext == 7) {
                 switch (i) {
-                    case 0:  // FPREM
-                        c.FpuSetSt(0, fmod(s, c.FpuSt(1))); return;
+                    case 0: {  // FPREM（同上清 C2、設商數位元）
+                        double t1 = c.FpuSt(1);
+                        long long q = t1 ? (long long)trunc(s / t1) : 0;
+                        c.fpuSw &= ~0x4700;
+                        if (q & 4) c.fpuSw |= 0x0100;
+                        if (q & 1) c.fpuSw |= 0x0200;
+                        if (q & 2) c.fpuSw |= 0x4000;
+                        c.FpuSetSt(0, fmod(s, t1)); return;
+                    }
                     case 1: {  // FYL2XP1
                         double r = c.FpuSt(1) * (log1p(s) / log(2.0));
                         c.FpuPop(); c.FpuSetSt(0, r); return;
                     }
                     case 2: c.FpuSetSt(0, sqrt(s)); return;   // FSQRT
                     case 3: {                                 // FSINCOS
+                        c.fpuSw &= ~0x0400;
                         c.FpuSetSt(0, sin(s));
                         c.FpuPush(cos(s));
                         return;
@@ -1072,8 +1089,8 @@ static void FpuStep(Cpu& c, uint8_t op, int segOverride, bool addr32,
                     case 5:  // FSCALE
                         c.FpuSetSt(0, ldexp(s, (int)trunc(c.FpuSt(1))));
                         return;
-                    case 6: c.FpuSetSt(0, sin(s)); return;    // FSIN
-                    case 7: c.FpuSetSt(0, cos(s)); return;    // FCOS
+                    case 6: c.fpuSw &= ~0x0400; c.FpuSetSt(0, sin(s)); return;  // FSIN
+                    case 7: c.fpuSw &= ~0x0400; c.FpuSetSt(0, cos(s)); return;  // FCOS
                 }
             }
             break;
@@ -3492,6 +3509,7 @@ static HINSTANCE g_inst = nullptr;
 static bool g_win31Frame = true;  // 預設 Win3.1 風格視窗框
 static std::map<uint16_t, HWND> g_hwndMap;
 static std::map<HWND, uint16_t> g_hwndRev;
+static std::map<uint16_t, std::pair<int,int>> g_minTrack;  // guest hwnd -> ptMinTrackSize（第三十二輪）
 static std::map<uint16_t, HDC> g_hdcMap;
 static uint16_t g_nextHandle = 0x100;
 static const uint16_t FAKE_HINSTANCE = 0x0ABC;
@@ -3826,6 +3844,12 @@ static uint32_t SendWmCreate(uint16_t procSel, uint16_t procOff,
         callHooks(WM_GETMINMAXINFO, false);
         CallGuest(procSel, procOff,
                   {guest, WM_GETMINMAXINFO, 0, sel, moff});
+        // 第三十二輪：讀回 guest 修改的 ptMinTrackSize，SetWindowPos/
+        // MoveWindow 據此 clamp（真 Windows 語意）。LView 啟動時
+        // 逐格縮小探測最小寬度、靠 client 不再變化收斂；不 clamp
+        // 則寬度一路負下去、迴圈永不結束、主視窗開不出來。
+        g_minTrack[guest] = {(int16_t)g_mem.Read16(sel, moff + 12),
+                             (int16_t)g_mem.Read16(sel, moff + 14)};
     }
     callHooks(WM_NCCREATE, true);
     CallGuest(procSel, procOff, {guest, WM_NCCREATE, 0, sel, 0});
@@ -4513,10 +4537,22 @@ static std::vector<std::pair<RECT, int>> MenuBarRects(HWND frame) {
         DrawTextW(dc, txt.c_str(), -1, &rc,
                   DT_CALCRECT | DT_SINGLELINE);
         int w = rc.right + 16;
+        RECT frc; GetClientRect(frame, &frc);
+        // 第三十二輪：選單列換行（真 Win3.1 語意）。視窗變窄時
+        // 選單項目換到下一列、client 高度隨之減少；LView 啟動時
+        // 二分搜尋量測此高度變化決定最小寬度，永遠一列則其
+        // 探測迴圈不收斂、主視窗開不出來。
+        if (!rightAlign && x > b + 4 && x + w > frc.right - b) {
+            x = b + 4;
+            y += FRAME_MENU;
+        }
         int ix = x;
         if (rightAlign) {  // \b 右對齊（Help 選單）
-            RECT frc; GetClientRect(frame, &frc);
             ix = frc.right - b - w;
+            if (ix < x && x > b + 4) {  // 與前項重疊則換列右對齊
+                y += FRAME_MENU;
+                x = b + 4;
+            }
         } else x += w;
         out.push_back({{ix, y, ix + w, y + FRAME_MENU}, i});
     }
@@ -4527,7 +4563,12 @@ static std::vector<std::pair<RECT, int>> MenuBarRects(HWND frame) {
 }
 static int FrameMenuHeight(HWND frame) {
     auto it = g_frames.find(frame);
-    return (it != g_frames.end() && it->second.menu) ? FRAME_MENU : 0;
+    if (it == g_frames.end() || !it->second.menu) return 0;
+    int top = FrameBorder(frame) + FrameCaptionHeight(frame);
+    int bottom = top + FRAME_MENU;
+    for (auto& pr : MenuBarRects(frame))
+        bottom = std::max(bottom, (int)pr.first.bottom);
+    return bottom - top;
 }
 
 static void PaintWin31Frame(HWND frame, HDC dc) {
@@ -4626,7 +4667,7 @@ static void PaintWin31Frame(HWND frame, HDC dc) {
     }  // capH
     // Win3.1 選單列：灰底黑字，標題列下方
     if (FrameMenuHeight(frame)) {
-        RECT bar{b, b + capH, w - b, b + capH + FRAME_MENU};
+        RECT bar{b, b + capH, w - b, b + capH + FrameMenuHeight(frame)};
         HBRUSH menuBrush = CreateSolidBrush(RGB(192, 192, 192));
         FillRect(dc, &bar, menuBrush);
         DeleteObject(menuBrush);
@@ -9521,10 +9562,17 @@ static bool DispatchApi7(const std::string& name, const Import& im,
             if (px > sw - 50 || px < -50) px = 60;
             if (py > sh - 50 || py < -50) py = 40;
         }
+        int pcx = (int16_t)a.Word(4), pcy = (int16_t)a.Word(5);
+        if (fit != g_childToFrame.end() && !(a.Word(6) & SWP_NOSIZE) &&
+            (g_frames[fit->second].guestStyle & WS_THICKFRAME)) {
+            auto mt = g_minTrack.find(a.Word(0));
+            if (mt != g_minTrack.end()) {
+                if (mt->second.first > 0) pcx = std::max(pcx, mt->second.first);
+                if (mt->second.second > 0) pcy = std::max(pcy, mt->second.second);
+            }
+        }
         out = SetWindowPos(target, HostInsertAfter(a.Word(1)),
-                           px, py,
-                           (int16_t)a.Word(4), (int16_t)a.Word(5),
-                           a.Word(6));
+                           px, py, pcx, pcy, a.Word(6));
         if (fit != g_childToFrame.end()) LayoutFrameChild(fit->second);
         return true;
     }
@@ -16754,6 +16802,9 @@ static uint32_t DispatchApi(const Import& im) {
         std::string p = owner ? owner->path : g_ne.path;
         std::string sysName = SystemModuleName(a.Word(0));
         if (!sysName.empty()) p = sysName + ".DLL";
+        // 第三十二輪：回 DOS 路徑格式（反斜線）。guest 以反斜線
+        // 解析 App.Path，正斜線會得到空目錄（Simon File not found）
+        for (auto& ch : p) if (ch == '/') ch = '\\';
         int n = std::min<int>(a.Word(2) - 1, (int)p.size());
         for (int i = 0; i < n; ++i) g_mem.Write8(sel, off + i, p[i]);
         g_mem.Write8(sel, off + n, 0);
@@ -17231,6 +17282,7 @@ static uint32_t DispatchApi(const Import& im) {
         uint16_t sel, off; a.FarPtr(1, sel, off);
         RECT rc{};
         if (h) GetClientRect(h, &rc);
+        Logf("[API] GetClientRect guest=%04X rc=%ld,%ld,%ld,%ld\n", a.Word(0), rc.left, rc.top, rc.right, rc.bottom);
         g_mem.Write16(sel, off, (uint16_t)rc.left);
         g_mem.Write16(sel, off + 2, (uint16_t)rc.top);
         g_mem.Write16(sel, off + 4, (uint16_t)rc.right);
@@ -17804,6 +17856,18 @@ static uint32_t DispatchApi(const Import& im) {
             else if ((style & 3) == 2) mode = "r+b";  // OF_READWRITE
             uint16_t sel, off; a.FarPtr(1, sel, off);
             ofSel = sel; ofOff = off;
+            // 第三十二輪：OF_REOPEN 時檔名取自 OFSTRUCT.szPathName，
+            // lpFileName 忽略（MSDN 語意）；舊碼用空 lpFileName 開檔
+            // 失敗，VB1 runtime 重開 exe 讀表單資源跳 File not found
+            if ((style & 0x8000) && sel) {
+                std::string reopen;
+                for (int i = 0; i < 120; ++i) {
+                    uint8_t ch = g_mem.Read8(sel, (uint16_t)(off + 8 + i));
+                    if (!ch) break;
+                    reopen.push_back((char)ch);
+                }
+                if (!reopen.empty()) path = reopen;
+            }
             if (sel) {
                 g_mem.Write8(sel, off, 128);       // cBytes
                 g_mem.Write8(sel, off + 1, 1);     // fFixedDisk
@@ -18131,6 +18195,7 @@ static uint32_t DispatchApi(const Import& im) {
             }
         }
         uint16_t sel, off; a.FarPtr(2, sel, off);
+        Logf("[API] LoadString id=%d -> \"%s\"\n", id, s.c_str());
         return WriteGuestStr(sel, off, s, a.Word(3));
     }
     if (name == "LoadMenu") {
@@ -18584,6 +18649,14 @@ static uint32_t DispatchApi(const Import& im) {
         int nw = (int16_t)a.Word(3), nh = (int16_t)a.Word(4);
         Logf("[API] MoveWindow guest=%04X x=%d y=%d w=%d h=%d\n",
              a.Word(0), nx, ny, nw, nh);
+        if (fit != g_childToFrame.end() &&
+            (g_frames[fit->second].guestStyle & WS_THICKFRAME)) {
+            auto mt = g_minTrack.find(a.Word(0));
+            if (mt != g_minTrack.end()) {
+                if (mt->second.first > 0) nw = std::max(nw, mt->second.first);
+                if (mt->second.second > 0) nh = std::max(nh, mt->second.second);
+            }
+        }
         // 尺寸位置未變不呼叫宿主 MoveWindow：比照真實 Windows 不送
         // WM_SIZE，避免 guest 在 WM_SIZE 內 MoveWindow 無限遞迴。
         RECT cur{};
@@ -18610,6 +18683,8 @@ static uint32_t DispatchApi(const Import& im) {
             if (idx == SM_CYCAPTION) return FRAME_CAPTION;
             if (idx == SM_CYMENU) return FRAME_MENU;
             if (idx == SM_CXSIZE || idx == SM_CYSIZE) return 20;
+            if (idx == SM_CXMIN || idx == SM_CXMINTRACK) return 100;
+            if (idx == SM_CYMIN || idx == SM_CYMINTRACK) return 50;
             // 虛擬顯示尺寸：依螢幕縮放的舊程式（Wintris）在
             // 1280x900 會開到 98% 高；回 Win3.1 時代 800x600
             if (idx == SM_CXSCREEN || idx == SM_CXFULLSCREEN) return 800;
@@ -23035,6 +23110,21 @@ static int SelfTest() {
     check(ResolveCaseInsensitive("\\NoSuchDirR31\\file.txt") ==
               "/NoSuchDirR31/file.txt",
           "ResolveCaseInsensitive root prefix");
+    // FPREM 完成清 C2、設商數位元（第三十二輪 Phoebe 忙迴圈）
+    {
+        put(0x80, {0xD9, 0xF8, 0xCB});  // fprem; retf
+        Cpu fc{};
+        fc.CS() = 0x2000; fc.ip = 0x80; fc.DS() = 0x4000;
+        fc.SS() = 0x3000; fc.SP() = 0x0FFE;
+        fc.Push16(SEL_SENTINEL); fc.Push16(0);
+        fc.FpuPush(2.0); fc.FpuPush(7.0);  // ST=7, ST(1)=2
+        fc.fpuSw = 0x0400;                 // C2 先設
+        g_cpu = fc;
+        StepWithThunk();
+        check(!(g_cpu.fpuSw & 0x0400) && g_cpu.FpuSt(0) == 1.0 &&
+                  (g_cpu.fpuSw & 0x0200),  // 商 3 的 Q0 -> C1
+              "FPREM clears C2 + quotient bits");
+    }
 
     // string ops: rep movsb
     const char* src = "Win16";
