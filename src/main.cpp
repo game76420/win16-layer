@@ -101,6 +101,7 @@ struct GuestMem {
             segs[(uint16_t)(sel + 8 * i)] = backing;
             bases[(uint16_t)(sel + 8 * i)] = i * 0x10000;
         }
+        InvalidateCache();
         return sel;
     }
     void FreeBlock(uint16_t sel) {
@@ -164,6 +165,7 @@ struct GuestMem {
         size_t base = bases.count(sel) ? bases[sel] : 0;
         bases[alias] = base;
         bases[(uint16_t)(alias + 1)] = base;
+        InvalidateCache();
         return (uint16_t)(alias + 1);
     }
     bool Resize(uint16_t sel, size_t size) {
@@ -182,6 +184,7 @@ struct GuestMem {
                 }
             }
         }
+        InvalidateCache();
         return true;
     }
     size_t Size(uint16_t sel) const {
@@ -1193,6 +1196,7 @@ static void FpuStep(Cpu& c, uint8_t op, int segOverride, bool addr32,
 }
 
 // 執行一條指令；thunk/sentinel 由呼叫端在 step 前攔截
+static void SetupPsp();
 static void CpuStep(Cpu& c) {
     if (c.halted) return;
     uint16_t startIp = c.ip;
@@ -1862,7 +1866,7 @@ static void CpuStep(Cpu& c) {
                 g_mem.Write8(dtaSel, (uint16_t)(dtaOff + 30 +
                              std::min<size_t>(base.size(), 12)), 0);
                 c.cf = false; return; }
-            case 0x51: case 0x62: c.BX() = 0x0ABC; return;    // PSP
+            case 0x51: case 0x62: SetupPsp(); c.BX() = 0x0AB0; return;  // PSP（第三十四輪：與 SetupPsp/ES/DTA 一致，舊回 hInstance 0ABC 未配置，VB1 runtime 讀 [PDB:2C] 環境段得 0、程式路徑空字串，Simon File not found）
             case 0x48: c.cf = true; c.AX() = 8; c.BX() = 0; return;  // 配置記憶體失敗
             case 0x1A: g_dtaSel = c.DS(); g_dtaOff = c.DX(); return;
             case 0x2F: c.ES() = g_dtaSel ? g_dtaSel : 0x0AB0;
@@ -5592,6 +5596,8 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HDC drawMemDc = nullptr;
         HBITMAP drawBmp = nullptr, drawOldBmp = nullptr;
         HDC drawBtnDc = nullptr;
+        HDC drawSnapDc = nullptr;
+        HBITMAP drawSnapBmp = nullptr, drawSnapOld = nullptr;
         POINT drawBtnPt{0, 0};
         const uint16_t sel = 0xE610;
         if (!g_mem.Valid(sel)) g_mem.Set(sel, 0x1000);
@@ -5629,6 +5635,19 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         drawOldBmp = (HBITMAP)SelectObject(drawMemDc, drawBmp);
                         BitBlt(drawMemDc, 0, 0, 640, 640, drawParentDc,
                                drawBtnPt.x - 160, drawBtnPt.y - 160, SRCCOPY);
+                        // 第三十四輪：snapshot 副本供 dirty diff；
+                        // guest 不畫進離屏 DC 時（Brick 以
+                        // GetDC(父視窗) 絕對座標繪製）不回貼，
+                        // 否則舊 snapshot 蓋掉 guest 剛畫的圖。
+                        drawSnapDc = CreateCompatibleDC(drawBtnDc);
+                        drawSnapBmp = CreateCompatibleBitmap(drawBtnDc,
+                                                             640, 640);
+                        if (drawSnapDc && drawSnapBmp) {
+                            drawSnapOld = (HBITMAP)SelectObject(
+                                drawSnapDc, drawSnapBmp);
+                            BitBlt(drawSnapDc, 0, 0, 640, 640,
+                                   drawMemDc, 0, 0, SRCCOPY);
+                        }
                         // 真 Win16：rcItem 為父視窗座標、DC 原點
                         // 父視窗 client（Brick Breaker 以絕對座標
                         // 繪工具列；Casino 以 rcItem 繪牌，兩者皆合）
@@ -5685,12 +5704,61 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             {GuestHwnd(hwnd), (uint16_t)msg, (uint16_t)wp, sel, 0});
         if (drawMemDc) {
             SetViewportOrgEx(drawMemDc, 0, 0, nullptr);
-            if (drawParentDc)
-                BitBlt(drawParentDc, drawBtnPt.x - 160, drawBtnPt.y - 160,
-                       640, 640, drawMemDc, 0, 0, SRCCOPY);
-            if (drawBtnDc)
-                BitBlt(drawBtnDc, 0, 0, 640, 640, drawMemDc, 160, 160,
-                       SRCCOPY);
+            // dirty bbox：離屏與 snapshot 逐列比對（GetDIBits）
+            RECT dirty{640, 640, 0, 0};
+            bool haveDirty = false;
+            if (drawSnapDc && drawSnapBmp) {
+                BITMAPINFO bi{};
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = 640;
+                bi.bmiHeader.biHeight = -640;
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                bi.bmiHeader.biCompression = BI_RGB;
+                std::vector<uint32_t> a(640 * 640), b(640 * 640);
+                HBITMAP memBmp = (HBITMAP)GetCurrentObject(
+                    drawMemDc, OBJ_BITMAP);
+                if (GetDIBits(drawMemDc, memBmp, 0, 640, a.data(),
+                              &bi, DIB_RGB_COLORS) &&
+                    GetDIBits(drawSnapDc, drawSnapBmp, 0, 640, b.data(),
+                              &bi, DIB_RGB_COLORS)) {
+                    for (int y = 0; y < 640; y++) {
+                        const uint32_t* ra = &a[y * 640];
+                        const uint32_t* rb = &b[y * 640];
+                        if (memcmp(ra, rb, 640 * 4) == 0) continue;
+                        for (int x = 0; x < 640; x++) {
+                            if (ra[x] == rb[x]) continue;
+                            if (x < dirty.left) dirty.left = x;
+                            if (x + 1 > dirty.right) dirty.right = x + 1;
+                            if (y < dirty.top) dirty.top = y;
+                            if (y + 1 > dirty.bottom) dirty.bottom = y + 1;
+                            haveDirty = true;
+                        }
+                    }
+                } else {
+                    dirty = {0, 0, 640, 640}; haveDirty = true;
+                }
+            } else {
+                dirty = {0, 0, 640, 640}; haveDirty = true;
+            }
+            if (haveDirty) {
+                int dw = dirty.right - dirty.left;
+                int dh = dirty.bottom - dirty.top;
+                if (drawParentDc)
+                    BitBlt(drawParentDc,
+                           drawBtnPt.x - 160 + dirty.left,
+                           drawBtnPt.y - 160 + dirty.top, dw, dh,
+                           drawMemDc, dirty.left, dirty.top, SRCCOPY);
+                if (drawBtnDc)
+                    BitBlt(drawBtnDc, dirty.left - 160, dirty.top - 160,
+                           dw, dh, drawMemDc, dirty.left, dirty.top,
+                           SRCCOPY);
+            }
+            if (drawSnapDc) {
+                SelectObject(drawSnapDc, drawSnapOld);
+                DeleteObject(drawSnapBmp);
+                DeleteDC(drawSnapDc);
+            }
             SelectObject(drawMemDc, drawOldBmp);
             DeleteObject(drawBmp);
             g_drawDcOffset.erase(drawMemDc);
@@ -8669,7 +8737,7 @@ static bool DispatchApi7(const std::string& name, const Import& im,
                          uint32_t& out) {
     (void)im;
     // ================= KERNEL =================
-    if (name == "GetCurrentPDB") { out = 0x0ABC; return true; }
+    if (name == "GetCurrentPDB") { SetupPsp(); out = 0x0AB0; return true; }
     if (name == "SetHandleCount") {
         ApiArgs a({2});
         int prev = g_handleCount;
@@ -8690,12 +8758,12 @@ static bool DispatchApi7(const std::string& name, const Import& im,
     }
     if (name == "FreeSelector") {
         ApiArgs a({2});
-        // 偶/奇配對一起清（第二十二輪 selector parity）
-        uint16_t fs = a.Word(0) & ~1;
-        g_mem.Free(fs);
-        g_mem.Free((uint16_t)(fs + 1));
-        g_mem.bases.erase(fs);
-        g_mem.bases.erase((uint16_t)(fs + 1));
+        // 第三十四輪：真 Win16 FreeSelector 只釋放該 selector
+        // 本身；舊版連帶釋放 parity mate，guest 傳入
+        // GlobalAlloc selector（handle+1）時把 handle 一併
+        // 釋放，後續 GlobalLock/Free 語意全錯（LView 疑點）
+        g_mem.Free(a.Word(0));
+        g_mem.bases.erase(a.Word(0));
         g_selBase.erase(a.Word(0));
         g_selLimit.erase(a.Word(0));
         out = 0;
@@ -16335,9 +16403,13 @@ static bool ParseVbForm(const std::vector<uint8_t>& d, VbForm& f) {
                         d[k + 2] == 0x00) { k += 3; continue; }
                     if (d[k] == 0xFF && d[k + 1] == 0x01 &&
                         k + 3 < d.size()) { k += 4; continue; }
-                    if (d[k] == 0xFF && d[k + 1] != 0x03) { k += 2; continue; }
+                    if (d[k] == 0x00) { k += 1; continue; }
                     break;
                 }
+                // 第三十四輪：VB1 屬性串流以 FF 終止、其後 03
+                // 才是 dedent（舊碼 FF xx 跳 2 bytes 吞掉 03，
+                // Scribble 前景色子選單未關閉）
+                if (k < d.size() && d[k] == 0xFF) k++;
                 while (k < d.size() && d[k] == 0x03) { dedent++; k++; }
             }
             container = std::max(0, container - dedent);
@@ -16358,8 +16430,9 @@ static bool ParseVbForm(const std::vector<uint8_t>& d, VbForm& f) {
             if (d[k] != 0x02 && d[k] != 0x04) continue;
             int x = (int16_t)Rd16(d, k + 1), y = (int16_t)Rd16(d, k + 3);
             int w = (int16_t)Rd16(d, k + 5), h = (int16_t)Rd16(d, k + 7);
-            if (x >= 0 && x < 20000 && y >= 0 && y < 20000 &&
-                w >= 100 && w < 8000 && h >= 100 && h < 8000) {
+            if (x >= 0 && y >= 0 && w >= 100 && w < 8000 &&
+                h >= 100 && h < 8000 &&
+                x + w <= f.w * 15 + 240 && y + h <= f.h * 15 + 240) {
                 VbControl c{std::string((const char*)&d[i + 2], len),
                             x / 15, y / 15, w / 15, h / 15};
                 bool dup = false;
@@ -16388,8 +16461,9 @@ static bool ParseVbForm(const std::vector<uint8_t>& d, VbForm& f) {
         if (tag != 0x04 && tag != 0x05) continue;
         int x = (int16_t)Rd16(d, q + 4), y = (int16_t)Rd16(d, q + 6);
         int w = (int16_t)Rd16(d, q + 8), h = (int16_t)Rd16(d, q + 10);
-        if (x < 0 || x >= 20000 || y < 0 || y >= 20000 ||
-            w < 100 || w >= 12000 || h < 100 || h >= 8000) continue;
+        if (x < 0 || y < 0 || w < 100 || w >= 12000 ||
+            h < 100 || h >= 8000 || x + w > f.w * 15 + 240 ||
+            y + h > f.h * 15 + 240) continue;
         VbControl c{type == 0x01 ? "Label" : "CommandButton",
                     x / 15, y / 15, w / 15, h / 15,
                     std::string((const char*)&d[i + 3], len)};
@@ -16410,8 +16484,9 @@ static bool ParseVbForm(const std::vector<uint8_t>& d, VbForm& f) {
         if (d[q] != 0x04) continue;
         int x = (int16_t)Rd16(d, q + 1), y = (int16_t)Rd16(d, q + 3);
         int w = (int16_t)Rd16(d, q + 5), h = (int16_t)Rd16(d, q + 7);
-        if (x < 0 || x >= 20000 || y < 0 || y >= 20000 ||
-            w < 100 || w >= 12000 || h < 100 || h >= 8000) continue;
+        if (x < 0 || y < 0 || w < 100 || w >= 12000 ||
+            h < 100 || h >= 8000 || x + w > f.w * 15 + 240 ||
+            y + h > f.h * 15 + 240) continue;
         VbControl c{"CommandButton", x / 15, y / 15, w / 15, h / 15,
                     std::string((const char*)&d[i + 4], len)};
         bool dup = false;
@@ -16421,13 +16496,38 @@ static bool ParseVbForm(const std::vector<uint8_t>& d, VbForm& f) {
     }
     // VB2 Picture 記錄：FF 01 idx16 03 rect16x4（棋盤格佔位框）
     for (size_t i = 0; i + 13 < d.size(); ++i) {
-        if (d[i] != 0xFF || d[i + 1] != 0x01 || d[i + 4] != 0x03)
-            continue;
+        if (i == 0 || d[i - 1] != 0x18 || d[i] != 0xFF ||
+            d[i + 1] != 0x01 || d[i + 4] != 0x03)
+            continue;  // 前綴錨點（第三十四輪：選單串流假陽性）
         int x = (int16_t)Rd16(d, i + 5), y = (int16_t)Rd16(d, i + 7);
         int w = (int16_t)Rd16(d, i + 9), h = (int16_t)Rd16(d, i + 11);
-        if (x < 0 || x >= 20000 || y < 0 || y >= 20000 ||
-            w < 100 || w >= 8000 || h < 100 || h >= 8000) continue;
+        if (x < 0 || y < 0 || w < 100 || w >= 8000 ||
+            h < 100 || h >= 8000 || x + w > f.w * 15 + 240 ||
+            y + h > f.h * 15 + 240) continue;
         VbControl c{"PictureBox", x / 15, y / 15, w / 15, h / 15, ""};
+        bool dup = false;
+        for (auto& e : f.controls)
+            if (e.x == c.x && e.y == c.y && e.w == c.w && e.h == c.h)
+                dup = true;
+        if (!dup) f.controls.push_back(c);
+    }
+    // TextBox 記錄（第三十四輪 Russpad 原始 bytes 證實）：
+    // 02 FF 04 rect16x4 或 02 17 FF 18 03 FF 04 rect16x4
+    for (size_t i = 0; i + 12 < d.size(); ++i) {
+        size_t rp = 0;
+        if (d[i] == 0x02 && d[i + 1] == 0xFF && d[i + 2] == 0x04)
+            rp = i + 3;
+        else if (i + 15 < d.size() && d[i] == 0x02 && d[i + 1] == 0x17 &&
+                 d[i + 2] == 0xFF && d[i + 3] == 0x18 && d[i + 4] == 0x03 &&
+                 d[i + 5] == 0xFF && d[i + 6] == 0x04)
+            rp = i + 7;
+        else continue;
+        int x = (int16_t)Rd16(d, rp), y = (int16_t)Rd16(d, rp + 2);
+        int w = (int16_t)Rd16(d, rp + 4), h = (int16_t)Rd16(d, rp + 6);
+        if (x < 0 || y < 0 || w < 300 || w >= 14000 || h < 100 ||
+            h >= 8000 || x + w > f.w * 15 + 240 ||
+            y + h > f.h * 15 + 240) continue;
+        VbControl c{"TextBox", x / 15, y / 15, w / 15, h / 15, ""};
         bool dup = false;
         for (auto& e : f.controls)
             if (e.x == c.x && e.y == c.y && e.w == c.w && e.h == c.h)
@@ -17537,6 +17637,30 @@ static uint32_t DispatchApi(const Import& im) {
             if (a.Word(2)) InvalidateRect(h, nullptr, TRUE);
             return 0;
         }
+        if (a.Word(1) == WM_ERASEBKGND) {
+            // 第三十四輪：guest 自送 WM_ERASEBKGND(hdc) 後呼叫
+            // DefWindowProc 靠 class brush 填底（Cribbage 散牌
+            // 背景清除）；wParam 是 guest HDC 小整數，舊碼原值
+            // 交宿主 DefWindowProcW 拿無效 DC 填底靜默失敗。
+            HDC dc = HostHdc(a.Word(2));
+            if (!dc) return 0;
+            auto gcIt = g_windowClass.find(h);
+            if (gcIt != g_windowClass.end() && gcIt->second) {
+                uint16_t hb = gcIt->second->hbrBackground;
+                if (hb == 0) return 0;  // null brush：未擦除（WNEKO）
+                HBRUSH br = (hb >= 1 && hb <= 30 && !HostGdiObj(hb))
+                    ? (HBRUSH)(UINT_PTR)hb : (HBRUSH)HostGdiObj(hb);
+                if (!br) return 0;
+                RECT rc; GetClientRect(h, &rc);
+                FillRect(dc, &rc, br);
+                return 1;
+            }
+            return (uint32_t)DefWindowProcW(h, WM_ERASEBKGND,
+                                            (WPARAM)dc, 0);
+        }
+        if (a.Word(1) == WM_PAINT && a.Word(2))
+            return (uint32_t)DefWindowProcW(h, WM_PAINT,
+                (WPARAM)HostHdc(a.Word(2)), 0);
         if (PaintIconicDefault(h, a.Word(1))) return 0;
         // SC_* 預設處理轉 frame（child 宿主 DefWindowProc 無效）
         if (a.Word(1) == WM_SYSCOMMAND) {
@@ -17729,6 +17853,20 @@ static uint32_t DispatchApi(const Import& im) {
     if (name == "GetDC") {
         ApiArgs a({2});
         HWND h = HostHwnd(a.Word(0));
+        // 第三十四輪：宿主 guest client 強制加 WS_CLIPCHILDREN，
+        // guest 原 style 沒有時真 Win16 父 DC 可畫到子控制項區
+        // （Brick Breaker owner-draw 工具列靠 GetDC(主視窗)
+        // 絕對座標畫圖示）；暫時拿掉 style 取 DC 再還原。
+        auto fit = h ? g_childToFrame.find(h) : g_childToFrame.end();
+        bool guestClip = fit == g_childToFrame.end() ||
+            (g_frames[fit->second].guestStyle & WS_CLIPCHILDREN);
+        LONG st = h ? GetWindowLongW(h, GWL_STYLE) : 0;
+        if (h && !guestClip && (st & WS_CLIPCHILDREN)) {
+            SetWindowLongW(h, GWL_STYLE, st & ~WS_CLIPCHILDREN);
+            HDC dc = GetDCEx(h, nullptr, DCX_CACHE | DCX_CLIPSIBLINGS);
+            SetWindowLongW(h, GWL_STYLE, st);
+            return GuestHdc(dc);
+        }
         return GuestHdc(GetDC(h));  // h=NULL 時為螢幕 DC
     }
     if (name == "ReleaseDC") {
