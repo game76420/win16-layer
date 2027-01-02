@@ -248,6 +248,7 @@ static std::map<uint16_t, FILE*> g_files;  // Win16 HFILE（與
 // 可用 INT21 讀寫，反之亦然，KLOTSKI sco 根因第二十六輪）
 static int g_dosNextHandle = 5;
 static std::string g_dosBaseDir;  // guest exe 目錄（相對路徑基準）
+static std::string ResolveCaseInsensitive(const std::string& p);
 static std::string g_lastFileFail;  // 最近開啟失敗檔案（停機診斷用）
 static void NoteFileFail(const std::string& name) {
     if (!name.empty()) g_lastFileFail = name;
@@ -263,7 +264,8 @@ static uint16_t g_dtaSel = 0, g_dtaOff = 0x80;
 // （鏡像原安裝根目錄佈局），避免對映成 exe 目錄同名檔
 // 造成 FileCopy 自己複製自己截斷來源。
 static std::wstring ToWide(const std::string& s);
-static std::string MapGuestWritePath(const std::string& rawPath) {
+static std::string MapGuestWritePath(const std::string& rawPath,
+                                     bool createDirs = true) {
     std::string path = rawPath;
     for (auto& ch : path) if (ch == '\\') ch = '/';
     bool driveAbs = path.size() > 2 && path[1] == ':' && path[2] == '/';
@@ -318,7 +320,7 @@ static std::string MapGuestWritePath(const std::string& rawPath) {
                 size_t p = stripped.find('/', pos);
                 if (p == std::string::npos) break;
                 cur += stripped.substr(pos, p - pos);
-                CreateDirectoryW(ToWide(cur).c_str(), nullptr);
+                if (createDirs) CreateDirectoryW(ToWide(cur).c_str(), nullptr);
                 cur += '/';
                 pos = p + 1;
             }
@@ -343,7 +345,7 @@ static std::string MapGuestWritePath(const std::string& rawPath) {
         size_t p = stripped.find('/', pos);
         if (p == std::string::npos) break;
         cur += stripped.substr(pos, p - pos);
-        CreateDirectoryW(ToWide(cur).c_str(), nullptr);
+        if (createDirs) CreateDirectoryW(ToWide(cur).c_str(), nullptr);
         cur += '/';
         pos = p + 1;
     }
@@ -1821,9 +1823,14 @@ static void CpuStep(Cpu& c) {
                 std::string name = g_mem.ReadStr(c.DS(), c.DX());
                 std::string gp = name;
                 for (auto& ch : gp) if (ch == '\\') ch = '/';
-                // 去磁碟機前綴，絕對路徑以 basename 對映 guest 目錄
+                // 絕對路徑保留磁碟代號/根目錄直接查（第三十一
+                // 輪 AH=43 通用修法，與 Dos3Call 版一致）；
+                // 大小寫不敏感解析與根目錄對映為候選，basename
+                // 對映 guest 目錄只作最後 fallback
                 std::vector<std::string> cands;
+                cands.push_back(ResolveCaseInsensitive(name));
                 cands.push_back(gp);
+                cands.push_back(MapGuestWritePath(name, false));
                 if (!g_dosBaseDir.empty()) {
                     cands.push_back(g_dosBaseDir + gp);
                     size_t sl = gp.find_last_of('/');
@@ -4392,6 +4399,7 @@ struct FrameInfo {
     bool hasRestore = false;
 };
 static std::map<HWND, FrameInfo> g_frames;       // frame -> info
+static std::map<HWND, uint16_t> g_windowMenu;    // 視窗 -> guest menu（GetMenu/SetMenu，第三十一輪）
 static std::map<HWND, HWND> g_childToFrame;      // guest child -> frame
 static bool FrameZoomed(HWND f) {
     auto it = g_frames.find(f);
@@ -5044,6 +5052,8 @@ struct MdiClientInfo {
     std::vector<HWND> children;
     HWND active = nullptr;
     uint16_t firstChildId = 0xFF00;    // CLIENTCREATESTRUCT.idFirstChild
+    uint16_t lastWinMenuCopy = 0;      // 上次合併的 window menu 副本
+    uint16_t lastMergedMenu = 0;       // 上次 MDISETMENU 合併結果
 };
 static std::map<HWND, MdiClientInfo> g_mdiClients;    // client -> info
 static std::map<HWND, HWND> g_mdiChildClient;         // MDI child -> client
@@ -6797,11 +6807,59 @@ static uint32_t GuestSendMessage(HWND hwnd, uint16_t msg, uint16_t wp,
                 auto& info = g_mdiClients[hwnd];
                 uint16_t frameMenu = wp;
                 uint16_t windowMenu = (uint16_t)lp;
+                // frameMenu=0：保留 frame 現有選單為底，只更新
+                // window menu（第三十一輪）。但 VB3 MDI 作法是
+                // frame 從未 SetMenu、完整選單列（File/Project/
+                // Tag/Product/View/Report/Help）只經
+                // WM_MDISETMENU lParam 傳入；舊版把整列當
+                // window menu 包進視窗(W) popup，上方選單列
+                // 只剩視窗(W)。無現有 frame 選單（或現有者
+                // 是上次同路徑合併結果）時，lParam 選單直接
+                // 作選單列，末端附加視窗(W) 子視窗清單。
+                bool barFromWindow = false;
+                if (!frameMenu) {
+                    uint16_t current = 0;
+                    auto fit0 = g_childToFrame.find(info.frame);
+                    if (fit0 != g_childToFrame.end())
+                        current = g_frames[fit0->second].menu;
+                    if (!current && g_windowMenu.count(info.frame))
+                        current = g_windowMenu[info.frame];
+                    if ((!current || current == info.lastMergedMenu) &&
+                        windowMenu && g_menus.count(windowMenu))
+                        barFromWindow = true;
+                    else
+                        frameMenu = current;
+                }
                 uint16_t merged = NewGuestMenu();
-                if (g_menus.count(frameMenu))
+                if (barFromWindow) {
+                    for (auto& item : g_menus[windowMenu].items)
+                        g_menus[merged].items.push_back(item);
+                    uint16_t winCopy = NewGuestMenu();
+                    for (size_t i = 0; i < info.children.size(); ++i) {
+                        wchar_t title[128] = {};
+                        GetWindowTextW(info.children[i], title, 128);
+                        GuestMenuItem item;
+                        item.flags = MF_STRING |
+                            (info.children[i] == info.active
+                                 ? MF_CHECKED : 0);
+                        item.id = (uint16_t)(info.firstChildId + i);
+                        item.text = std::to_wstring(i + 1) + L" " +
+                                    title;
+                        g_menus[winCopy].items.push_back(item);
+                    }
+                    info.lastWinMenuCopy = winCopy;
+                    GuestMenuItem item;
+                    item.flags = MF_POPUP;
+                    item.submenu = winCopy;
+                    item.id = winCopy;
+                    item.text = L"視窗(&W)";
+                    g_menus[merged].items.push_back(item);
+                } else if (g_menus.count(frameMenu)) {
                     for (auto& item : g_menus[frameMenu].items)
                         g_menus[merged].items.push_back(item);
-                if (windowMenu && g_menus.count(windowMenu)) {
+                }
+                if (!barFromWindow && windowMenu &&
+                    g_menus.count(windowMenu)) {
                     // 找 frame menu 中對應 window menu 的 popup 位置，
                     // 若不存在則附加；子視窗清單加進 window menu 副本
                     uint16_t winCopy = NewGuestMenu();
@@ -6826,11 +6884,14 @@ static uint32_t GuestSendMessage(HWND hwnd, uint16_t msg, uint16_t wp,
                     }
                     bool replaced = false;
                     for (auto& item : g_menus[merged].items) {
-                        if (item.submenu == windowMenu) {
+                        if (item.submenu == windowMenu ||
+                            (info.lastWinMenuCopy &&
+                             item.submenu == info.lastWinMenuCopy)) {
                             item.submenu = winCopy;
                             replaced = true;
                         }
                     }
+                    info.lastWinMenuCopy = winCopy;
                     if (!replaced) {
                         GuestMenuItem item;
                         item.flags = MF_POPUP;
@@ -6840,8 +6901,10 @@ static uint32_t GuestSendMessage(HWND hwnd, uint16_t msg, uint16_t wp,
                         g_menus[merged].items.push_back(item);
                     }
                 }
+                info.lastMergedMenu = merged;
                 // 掛到 frame 視窗的 Win3.1 框選單列
                 HWND frame = info.frame;
+                if (frame) g_windowMenu[frame] = merged;
                 auto fit = g_childToFrame.find(frame);
                 if (fit != g_childToFrame.end()) {
                     g_frames[fit->second].menu = merged;
@@ -7044,6 +7107,24 @@ static uint32_t GuestSendMessage(HWND hwnd, uint16_t msg, uint16_t wp,
                               (start & 0xFFFF) | ((end & 0xFFFF) << 16));
             return (start & 0xFFFF) | ((end & 0xFFFF) << 16);
         }
+        case 0x00B1: {  // EM_SETSEL：Win16 wp=scroll flag、
+            // lp=MAKELONG(start,end)；Win32 wp=start、lp=end
+            // （第三十一輪，舊版只轉訊息值不轉參數）
+            int start = (int16_t)(lp & 0xFFFF);
+            int end = (int16_t)(lp >> 16);
+            return (uint32_t)SendMessageW(hwnd, msg, (WPARAM)start,
+                                          (LPARAM)end);
+        }
+        case 0x0140: {  // CB_GETEDITSEL：Win16 lp=DWORD*；
+            // Win32 wp=start*、lp=end*
+            DWORD start = 0, end = 0;
+            LRESULT r = SendMessageW(hwnd, msg, (WPARAM)&start,
+                                     (LPARAM)&end);
+            if (lpSel)
+                g_mem.Write32(lpSel, lpOff,
+                              (start & 0xFFFF) | ((end & 0xFFFF) << 16));
+            return (uint32_t)r;
+        }
         case 0x0152: {  // CB_GETDROPPEDCONTROLRECT：RECT16 回寫
             RECT rc = {};
             LRESULT r = SendMessageW(hwnd, msg, wp, (LPARAM)&rc);
@@ -7193,6 +7274,21 @@ static uint32_t CallStdClassProc(const std::wstring& base, HWND hwnd,
             g_mem.Write32(lpSel, lpOff,
                           (start & 0xFFFF) | ((end & 0xFFFF) << 16));
         return (start & 0xFFFF) | ((end & 0xFFFF) << 16);
+    }
+    if (hmsg == 0x00B1) {  // EM_SETSEL 參數轉換（同上）
+        int start = (int16_t)(lp & 0xFFFF);
+        int end = (int16_t)(lp >> 16);
+        return (uint32_t)CallWindowProcW(proc, hwnd, hmsg,
+                                         (WPARAM)start, (LPARAM)end);
+    }
+    if (hmsg == 0x0140) {  // CB_GETEDITSEL：Win16 lp=DWORD*
+        DWORD start = 0, end = 0;
+        LRESULT r = CallWindowProcW(proc, hwnd, hmsg,
+                                    (WPARAM)&start, (LPARAM)&end);
+        if (lpSel)
+            g_mem.Write32(lpSel, lpOff,
+                          (start & 0xFFFF) | ((end & 0xFFFF) << 16));
+        return (uint32_t)r;
     }
     if (hmsg == 0x00C4) {  // EM_GETLINE
         uint16_t cap = lpSel ? g_mem.Read16(lpSel, lpOff) : 0;
@@ -8342,45 +8438,71 @@ static std::string GuestPath(const std::string& p) {
 // 大小寫不敏感路徑解析（真 Windows 語意；Wine/Linux 底層
 // 區分大小寫）：逐段掃目錄找 _stricmp 命中，回實際大小寫
 // 路徑；最後一段可含萬用字元、原樣保留。解析失敗回原路徑。
+// 磁碟代號/根目錄前綴必須保留（第三十一輪）：舊版剝掉
+// C:\ 後以 cwd 相對解析，絕對路徑（真機
+// C:\Users\...\AHU\39F）逐段對不上，AH=43 誤回不存在，
+// VB GetAttr 錯誤 53 File not found；相對路徑佈局恰好
+// 對上 cwd 才沒爆。列目錄走寬字元，中文路徑段不經
+// ANSI codepage 猜測。
 static std::string ResolveCaseInsensitive(const std::string& p) {
     std::string path = GuestPath(p);
     while (path.find("//") != std::string::npos)
         path.replace(path.find("//"), 2, "/");
-    if (path.size() > 1 && path[1] == ':') path = path.substr(2);
-    while (!path.empty() && path[0] == '/') path = path.substr(1);
+    std::string prefix;  // "C:/"、"C:"、"/" 或空（相對路徑）
+    std::string rest = path;
+    if (path.size() > 1 && path[1] == ':') {
+        if (path.size() > 2 && path[2] == '/') {
+            prefix = path.substr(0, 3);
+            rest = path.substr(3);
+        } else {
+            prefix = path.substr(0, 2);
+            rest = path.substr(2);
+        }
+    } else if (!path.empty() && path[0] == '/') {
+        prefix = "/";
+        rest = path.substr(1);
+    }
     std::vector<std::string> parts;
     size_t pos = 0;
-    while (pos <= path.size()) {
-        size_t sl = path.find('/', pos);
-        parts.push_back(path.substr(
+    while (pos <= rest.size()) {
+        size_t sl = rest.find('/', pos);
+        parts.push_back(rest.substr(
             pos, sl == std::string::npos ? std::string::npos
                                          : sl - pos));
         if (sl == std::string::npos) break;
         pos = sl + 1;
     }
-    std::string cur;
+    std::string cur = prefix;
     for (size_t i = 0; i < parts.size(); ++i) {
         if (parts[i].empty() || parts[i] == ".") continue;
         if (i + 1 == parts.size()) {  // 最後一段原樣
-            if (!cur.empty()) cur += "/";
+            if (!cur.empty() && cur.back() != '/' &&
+                cur.back() != ':')
+                cur += "/";
             cur += parts[i];
             break;
         }
-        std::string scanDir = cur.empty() ? "*" : cur + "/*";
-        struct _finddata_t fdt {};
-        intptr_t fh = _findfirst(scanDir.c_str(), &fdt);
+        std::string scanDir =
+            cur.empty() ? std::string("*")
+                        : (cur.back() == '/' || cur.back() == ':'
+                               ? cur + "*"
+                               : cur + "/*");
+        WIN32_FIND_DATAW fd{};
+        HANDLE fh = FindFirstFileW(ToWide(scanDir).c_str(), &fd);
         std::string hit;
-        if (fh != -1) {
+        if (fh != INVALID_HANDLE_VALUE) {
             do {
-                if (_stricmp(fdt.name, parts[i].c_str()) == 0) {
-                    hit = fdt.name;
+                std::string nm = FromWide(fd.cFileName);
+                if (_stricmp(nm.c_str(), parts[i].c_str()) == 0) {
+                    hit = nm;
                     break;
                 }
-            } while (_findnext(fh, &fdt) == 0);
-            _findclose(fh);
+            } while (FindNextFileW(fh, &fd));
+            FindClose(fh);
         }
-        if (hit.empty()) return path;  // 解析失敗回原樣
-        if (!cur.empty()) cur += "/";
+        if (hit.empty()) return path;  // 解析失敗回原樣（含前綴）
+        if (!cur.empty() && cur.back() != '/' && cur.back() != ':')
+            cur += "/";
         cur += hit;
     }
     return cur.empty() ? path : cur;
@@ -8942,7 +9064,7 @@ static bool DispatchApi7(const std::string& name, const Import& im,
                 DWORD attr = GetFileAttributesW(ToWide(gp).c_str());
                 if (attr == INVALID_FILE_ATTRIBUTES)
                     attr = GetFileAttributesW(
-                        ToWide(MapGuestWritePath(name)).c_str());
+                        ToWide(MapGuestWritePath(name, false)).c_str());
                 if (attr == INVALID_FILE_ATTRIBUTES &&
                     !g_dosBaseDir.empty()) {
                     size_t sl = gp.find_last_of('/');
@@ -16722,8 +16844,9 @@ static uint32_t DispatchApi(const Import& im) {
         if (y == (int16_t)0x8000) y = CW_USEDEFAULT;
         if (w == (int16_t)0x8000) w = CW_USEDEFAULT;
         if (h == (int16_t)0x8000) h = CW_USEDEFAULT;
-        Logf("[API] CreateWindow class=%ls title=%ls style=%08lX x=%d y=%d w=%d h=%d parent=%04X\n",
-             wcls.c_str(), title.c_str(), style, x, y, w, h, a.Word(7));
+        Logf("[API] CreateWindow class=%ls title=%ls style=%08lX x=%d y=%d w=%d h=%d parent=%04X menu=%04X\n",
+             wcls.c_str(), title.c_str(), style, x, y, w, h, a.Word(7),
+             a.Word(8));
         // CW 慣用法（第十八輪 atimer）：x=CW 時 y 忽略、w=CW 時
         // h 忽略，系統給預設；不處理則 h=0 幾何塌陷只剩一線
         if (!parent && !(style & WS_CHILD)) {
@@ -16918,6 +17041,7 @@ static uint32_t DispatchApi(const Import& im) {
                  mid, mname.c_str(), menuParam);
         }
         if (menuParam && g_menus.count(menuParam)) {
+            g_windowMenu[hwnd] = menuParam;
             auto fit = g_childToFrame.find(hwnd);
             if (fit != g_childToFrame.end()) {
                 g_frames[fit->second].menu = menuParam;
@@ -18081,7 +18205,9 @@ static uint32_t DispatchApi(const Import& im) {
     }
     // --- USER 選單 ---
     if (name == "CreateMenu" || name == "CreatePopupMenu") {
-        return NewGuestMenu();
+        uint16_t m = NewGuestMenu();
+        Logf("[MENU] %s -> %04X\n", name.c_str(), m);
+        return m;
     }
     if (name == "AppendMenu" || name == "InsertMenu") {
         // AppendMenu(hMenu, flags, id, item); InsertMenu(hMenu, pos, flags, id, item)
@@ -18099,8 +18225,13 @@ static uint32_t DispatchApi(const Import& im) {
         item.flags = flags;
         item.id = id;
         if (flags & MF_POPUP) item.submenu = id;
-        else if (!(flags & MF_SEPARATOR) && sel)
+        // MF_POPUP 項目文字同樣要保存（第三十一輪 CAS31
+        // 上方選單列只剩視窗(W)：VB 以 AppendMenu 建選單列，
+        // popup 文字被丟棄使 File/Project/Tag 等全空白）
+        if (!(flags & MF_SEPARATOR) && sel)
             item.text = ToWide(g_mem.ReadStr(sel, off));
+        Logf("[MENU] AppendMenu menu=%04X flags=%04X id=%04X text=%ls\n",
+             menu, flags, id, item.text.c_str());
         if (pos < 0 || pos >= (int)it->second.items.size())
             it->second.items.push_back(item);
         else
@@ -18177,12 +18308,18 @@ static uint32_t DispatchApi(const Import& im) {
         HWND h = HostHwnd(a.Word(0));
         auto fit = g_childToFrame.find(h);
         if (fit != g_childToFrame.end()) return g_frames[fit->second].menu;
-        return 0;
+        auto mit = g_windowMenu.find(h);
+        return mit == g_windowMenu.end() ? 0 : mit->second;
     }
     if (name == "SetMenu") {
         ApiArgs a({2, 2});
         HWND h = HostHwnd(a.Word(0));
+        Logf("[MENU] SetMenu guest=%04X menu=%04X items=%d\n",
+             a.Word(0), a.Word(1),
+             g_menus.count(a.Word(1))
+                 ? (int)g_menus[a.Word(1)].items.size() : -1);
         if (!h) return 0;
+        g_windowMenu[h] = a.Word(1);
         auto fit = g_childToFrame.find(h);
         if (fit != g_childToFrame.end()) {
             g_frames[fit->second].menu = a.Word(1);
@@ -21414,7 +21551,7 @@ static uint32_t DispatchApi(const Import& im) {
         item->flags = a.Word(2) & ~MF_BYPOSITION;
         item->id = a.Word(3);
         item->submenu = (item->flags & MF_POPUP) ? a.Word(3) : 0;
-        if (!(item->flags & (MF_POPUP | MF_SEPARATOR)) && sel)
+        if (!(item->flags & MF_SEPARATOR) && sel)
             item->text = ToWide(g_mem.ReadStr(sel, off));
         return 1;
     }
@@ -22891,6 +23028,13 @@ static int SelfTest() {
     check(Utf8OrAnsiToWide("回呼跳到無效 segment 3200:7468") ==
               L"回呼跳到無效 segment 3200:7468",
           "Utf8OrAnsiToWide fault UTF-8");
+    // AH=43 絕對路徑解析保留磁碟代號/根目錄（第三十一輪）
+    check(ResolveCaseInsensitive("C:\\NoSuchDirR31\\AHU\\39F") ==
+              "C:/NoSuchDirR31/AHU/39F",
+          "ResolveCaseInsensitive drive prefix");
+    check(ResolveCaseInsensitive("\\NoSuchDirR31\\file.txt") ==
+              "/NoSuchDirR31/file.txt",
+          "ResolveCaseInsensitive root prefix");
 
     // string ops: rep movsb
     const char* src = "Win16";
@@ -23826,8 +23970,15 @@ static int SelfTest() {
         uint32_t sub = callApi("USER", "CreatePopupMenu", {});
         callApi("USER", "AppendMenu",
                 {(uint16_t)sub, 0, 201, 0x4000, 0xE80});
+        const char* fileText = "&File";
+        for (int i = 0; i < 5; ++i)
+            g_mem.Write8(0x4000, (uint16_t)(0xE88 + i), fileText[i]);
+        g_mem.Write8(0x4000, 0xE8D, 0);
         callApi("USER", "AppendMenu",
-                {(uint16_t)menu, MF_POPUP, (uint16_t)sub, 0, 0});
+                {(uint16_t)menu, MF_POPUP, (uint16_t)sub, 0x4000, 0xE88});
+        check(g_menus[(uint16_t)menu].items.size() == 1 &&
+                  g_menus[(uint16_t)menu].items[0].text == L"&File",
+              "AppendMenu MF_POPUP text");
         uint32_t menuCount = callApi("USER", "GetMenuItemCount",
                                      {(uint16_t)menu});
         uint32_t menuState = callApi("USER", "GetMenuState",
