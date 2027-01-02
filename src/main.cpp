@@ -243,6 +243,9 @@ struct GuestMem {
 static GuestMem g_mem;
 // INT21 DOS 檔案子集狀態（明標非完整 DOS 支援）
 static std::map<int, FILE*> g_dosFiles;
+static std::map<uint16_t, FILE*> g_files;  // Win16 HFILE（與
+// g_dosFiles 同一 handle 空間雙登記：OpenFile 開的檔 guest
+// 可用 INT21 讀寫，反之亦然，KLOTSKI sco 根因第二十六輪）
 static int g_dosNextHandle = 5;
 static std::string g_dosBaseDir;  // guest exe 目錄（相對路徑基準）
 static std::string g_lastFileFail;  // 最近開啟失敗檔案（停機診斷用）
@@ -1486,6 +1489,38 @@ static void CpuStep(Cpu& c) {
         return;
     }
     if (op == 0xCC) { c.Fault("INT3", startIp, op); return; }
+    if (op == 0xCE) return;  // INTO：OF 未觸發當 NOP（虛擬環境）
+    if (op == 0xCF) {  // IRET（CAS31 清理路徑實測，第二十六輪）
+        c.ip = op32 ? (uint16_t)c.Pop32() : c.Pop16();
+        c.CS() = c.Pop16();
+        uint32_t f = op32 ? c.Pop32() : c.Pop16();
+        c.cf = f & 1; c.pf = f & 4; c.af = f & 0x10; c.zf = f & 0x40;
+        c.sf = f & 0x80; c.intf = f & 0x200; c.df = f & 0x400;
+        c.of = f & 0x800;
+        return;
+    }
+    if (op >= 0x6C && op <= 0x6F) {  // INS/OUTS：虛擬 port
+        int bits = (op & 1) ? W : 8;
+        int step = (bits / 8) * (c.df ? -1 : 1);
+        auto one = [&]() {
+            if (op <= 0x6D) {  // INS：讀 port 回 0xFF 填 ES:DI
+                if (bits == 8) g_mem.Write8(c.ES(), c.DI(), 0xFF);
+                else if (bits == 16) g_mem.Write16(c.ES(), c.DI(), 0xFFFF);
+                else g_mem.Write32(c.ES(), c.DI(), 0xFFFFFFFF);
+                c.DI() = (uint16_t)(c.DI() + step);
+            } else {  // OUTS：丟棄 DS:SI
+                c.SI() = (uint16_t)(c.SI() + step);
+            }
+        };
+        if (rep) {
+            while ((addr32 ? c.GetR32(1) : c.CX()) != 0) {
+                one();
+                if (addr32) c.SetR32(1, c.GetR32(1) - 1);
+                else c.CX()--;
+            }
+        } else one();
+        return;
+    }
     if (op == 0xCD) {  // INT imm（實測樣本啟動段常用子集）
         uint8_t n = c.Fetch8();
         uint8_t ah = c.GetR8(4), al = c.GetR8(0);
@@ -1548,12 +1583,25 @@ static void CpuStep(Cpu& c) {
                      f ? "OK" : "失敗");
                 if (!f) { c.cf = true; c.AX() = 2; return; }
                 int h = g_dosNextHandle++;
+                while (g_dosFiles.count(h) || g_files.count((uint16_t)h))
+                    h = g_dosNextHandle++;
                 g_dosFiles[h] = f;
+                g_files[(uint16_t)h] = f;
                 c.AX() = (uint16_t)h; c.cf = false; return; }
-            case 0x3E: {  // 關閉 handle BX
+            case 0x3E: {  // 關閉 handle BX（兩表都清，dup 別名
+                // 還在時不 fclose）
                 auto it = g_dosFiles.find(c.BX());
-                if (it != g_dosFiles.end()) { fclose(it->second);
-                    g_dosFiles.erase(it); }
+                if (it != g_dosFiles.end()) {
+                    FILE* f = it->second;
+                    g_dosFiles.erase(it);
+                    g_files.erase(c.BX());
+                    bool alias = false;
+                    for (auto& kv : g_dosFiles)
+                        if (kv.second == f) alias = true;
+                    for (auto& kv : g_files)
+                        if (kv.second == f) alias = true;
+                    if (!alias) fclose(f);
+                }
                 c.cf = false; return; }
             case 0x42: {  // seek BX, CX:DX, AL=origin
                 auto it = g_dosFiles.find(c.BX());
@@ -3766,7 +3814,13 @@ static uint32_t g_localHeapCeiling = 0xA000;
 struct LocalHeap {
     std::map<uint16_t, LocalBlock> blocks;
     uint16_t next = 0x10;
+    uint16_t start = 0x10;
     uint16_t limit = 0;  // 0=不限（segment 大小）
+    // movable handle slot 從 heap 尾端往下配（真 Win16 handle
+    // table 在 heap 尾端；交錯配置使 fixed slot 碎片化、
+    // 壓縮搬不動，CAS31 主表單 heap OOM 第二十六輪）
+    uint16_t handleNext = 0xFFF0;
+    std::vector<uint16_t> freeSlots;
 };
 static std::map<uint16_t, LocalHeap> g_localHeaps;
 // movable local handle 對映（第二十二輪 CAS31/Chinese
@@ -3806,10 +3860,61 @@ static COLORREF ResolveGuestColor(uint32_t c) {
     if (c & 0x80000000) return GetSysColor((int)(c & 0xFF));
     return c & 0xFFFFFF;
 }
+// local heap 壓縮（真 Win16 LocalCompact 語意，第二十六輪）：
+// bump 撞上限時把未鎖定的 movable 資料 block 往下搬填空洞，
+// 更新 handle 物化 word 與對映；fixed block 與 handle slot
+// 本身不搬。回傳壓縮後 bump 起點。
+static uint16_t CompactLocalHeap(uint16_t heapSel,
+                                 std::map<uint16_t, LocalBlock>& blocks,
+                                 uint16_t start) {
+    // movable 資料 block offset -> handle
+    std::map<uint16_t, uint16_t> dataToHandle;
+    for (auto& kv : g_localHandles) {
+        if (kv.first.first != heapSel) continue;
+        if (!g_localMovable.count(kv.first)) continue;
+        if (kv.second) dataToHandle[kv.second] = kv.first.second;
+    }
+    std::map<uint16_t, LocalBlock> nb;
+    uint32_t cursor = start;
+    int moved = 0;
+    for (auto& kv : blocks) {
+        uint16_t off = kv.first;
+        LocalBlock blk = kv.second;
+        if (!blk.used) continue;
+        auto hit = dataToHandle.find(off);
+        bool movableData = hit != dataToHandle.end() &&
+            g_localLockCount[{heapSel, hit->second}] == 0;
+        if (movableData && cursor < off) {
+            uint16_t noff = (uint16_t)cursor;
+            for (uint32_t i = 0; i < blk.size; ++i)
+                g_mem.Write8(heapSel, (uint16_t)(noff + i),
+                             g_mem.Read8(heapSel, (uint16_t)(off + i)));
+            g_localHandles[{heapSel, hit->second}] = noff;
+            g_mem.Write16(heapSel, hit->second, noff);
+            nb[noff] = blk;
+            cursor = (uint32_t)noff + blk.size;
+            ++moved;
+        } else {
+            nb[off] = blk;
+            if ((uint32_t)off + blk.size > cursor)
+                cursor = (uint32_t)off + blk.size;
+        }
+    }
+    blocks = nb;
+    if (moved)
+        Logf("[MEM] LocalCompact heap=%04X moved=%d next=%04X\n",
+             heapSel, moved, (uint16_t)cursor);
+    return (uint16_t)cursor;
+}
 // 內部 region 配置（first-fit 重用＋bump）
 static uint16_t AllocLocalRegion(uint16_t heapSel, bool perSeg,
                                  uint16_t size, bool zeroInit) {
-    uint16_t alloc = (uint16_t)((std::max<uint16_t>(size, 1) + 15) & ~15);
+    // Win16 local heap 粒度 4 bytes；舊版 16 對齊＋16-byte
+    // movable handle slot 在 CAS31 主表單 heap（1497 次配置）
+    // 浪費約 21KB，heap 撞 0xF000 上限跳 Out of memory
+    // （第二十六輪）。handle slot 改 4 bytes（word block＋
+    // lock byte），對齊改 4。
+    uint16_t alloc = (uint16_t)((std::max<uint16_t>(size, 1) + 1) & ~1);
     if (perSeg) {
         LocalHeap& heap = g_localHeaps[heapSel];
         for (auto& kv : heap.blocks) {
@@ -3825,7 +3930,16 @@ static uint16_t AllocLocalRegion(uint16_t heapSel, bool perSeg,
             }
         }
         uint16_t off = heap.next;
-        if ((uint32_t)off + alloc > 0xF000) return 0;
+        if ((uint32_t)off + alloc > heap.handleNext) {
+            heap.next = CompactLocalHeap(heapSel, heap.blocks,
+                                         heap.start);
+            off = heap.next;
+            if ((uint32_t)off + alloc > heap.handleNext) {
+                Logf("[MEM] LocalAlloc 失敗 heap=%04X size=%u "
+                     "next=%04X\n", heapSel, size, off);
+                return 0;
+            }
+        }
         if (g_mem.Size(heapSel) < (size_t)off + alloc)
             g_mem.Resize(heapSel, (size_t)off + alloc);
         auto git = g_globalBlocks.find(GlobalHandleNorm(heapSel));
@@ -3857,9 +3971,15 @@ static uint16_t AllocLocalRegion(uint16_t heapSel, bool perSeg,
     }
     uint16_t off = g_localHeapNext;
     if ((uint32_t)off + alloc > g_localHeapCeiling) {
-        Logf("[MEM] LocalAlloc 失敗 size=%u next=%04X ceiling=%04X\n",
-             size, off, (uint16_t)g_localHeapCeiling);
-        return 0;
+        uint16_t start = g_localBlocks.empty()
+            ? off : g_localBlocks.begin()->first;
+        g_localHeapNext = CompactLocalHeap(sel, g_localBlocks, start);
+        off = g_localHeapNext;
+        if ((uint32_t)off + alloc > g_localHeapCeiling) {
+            Logf("[MEM] LocalAlloc 失敗 size=%u next=%04X ceiling=%04X\n",
+                 size, off, (uint16_t)g_localHeapCeiling);
+            return 0;
+        }
     }
     Logf("[MEM] LocalAlloc size=%u -> off=%04X\n", size, off);
     g_localHeapNext = off + alloc;
@@ -3900,6 +4020,43 @@ static uint16_t CurrentLocalHeap(bool& perSeg) {
     if (perSeg) return sel;
     return LocalHeapSel();
 }
+static uint16_t g_mainHandleNext = 0;
+static std::vector<uint16_t> g_mainFreeSlots;
+static uint16_t AllocHandleSlot(uint16_t heapSel, bool perSeg) {
+    uint16_t slot = 0;
+    if (perSeg) {
+        LocalHeap& heap = g_localHeaps[heapSel];
+        if (!heap.freeSlots.empty()) {
+            slot = heap.freeSlots.back();
+            heap.freeSlots.pop_back();
+        } else {
+            if (heap.handleNext < heap.next + 4) return 0;
+            heap.handleNext -= 4;
+            slot = heap.handleNext;
+        }
+    } else {
+        if (!g_mainFreeSlots.empty()) {
+            slot = g_mainFreeSlots.back();
+            g_mainFreeSlots.pop_back();
+        } else {
+            if (!g_mainHandleNext)
+                g_mainHandleNext = (uint16_t)g_localHeapCeiling;
+            if (g_mainHandleNext < g_localHeapNext + 4) return 0;
+            g_mainHandleNext -= 4;
+            slot = g_mainHandleNext;
+        }
+    }
+    if (g_mem.Size(heapSel) < (size_t)slot + 4)
+        g_mem.Resize(heapSel, std::max<size_t>(slot + 4, 0x10000));
+    for (int i = 0; i < 4; ++i)
+        g_mem.Write8(heapSel, (uint16_t)(slot + i), 0);
+    return slot;
+}
+static void FreeHandleSlot(uint16_t heapSel, bool perSeg, uint16_t slot) {
+    if (!slot) return;
+    if (perSeg) g_localHeaps[heapSel].freeSlots.push_back(slot);
+    else g_mainFreeSlots.push_back(slot);
+}
 static uint16_t GuestLocalAlloc(uint16_t flags, uint16_t size) {
     bool zeroInit = flags & 0x0040;  // LMEM_ZEROINIT
     bool movable = flags & 0x0002;   // LMEM_MOVEABLE
@@ -3913,13 +4070,13 @@ static uint16_t GuestLocalAlloc(uint16_t flags, uint16_t size) {
     // movable：handle slot 物化到 guest memory，
     // word@[handle]=block offset（VBRUN 直接解 handle，
     // 第二十二輪 CAS31 FindType 成環根因）
-    uint16_t handle = AllocLocalRegion(heapSel, perSeg, 16, true);
+    uint16_t handle = AllocHandleSlot(heapSel, perSeg);
     if (!handle) return 0;
     uint16_t block = size ? AllocLocalRegion(heapSel, perSeg, size,
                                              zeroInit)
                           : 0;
     if (size && !block) {
-        FreeLocalRegion(heapSel, perSeg, handle);
+        FreeHandleSlot(heapSel, perSeg, handle);
         return 0;
     }
     g_mem.Write16(heapSel, handle, block);
@@ -4087,7 +4244,6 @@ static std::map<HWND, DlgInfo> g_dialogs;
 static std::map<HWND, bool> g_paintValidated;
 
 // 檔案 I/O：guest handle -> FILE*
-static std::map<uint16_t, FILE*> g_files;
 static uint16_t GuestFile(FILE* f) {
     if (!f) return 0xFFFF;
     // DOS/Win16 HFILE 小號語意（第十八輪 Leonardo）：Actor 把
@@ -4096,11 +4252,13 @@ static uint16_t GuestFile(FILE* f) {
     for (uint16_t g = 5; g < 255; ++g) {
         if (!g_files.count(g) && !g_dosFiles.count(g)) {
             g_files[g] = f;
+            g_dosFiles[g] = f;
             return g;
         }
     }
     uint16_t g = g_nextHandle++;
     g_files[g] = f;
+    g_dosFiles[g] = f;
     return g;
 }
 
@@ -5989,14 +6147,16 @@ static LRESULT CALLBACK GroupBoxProc(HWND hwnd, UINT msg, WPARAM wp,
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(hwnd, &ps);
         RECT rc; GetClientRect(hwnd, &rc);
-        HBRUSH face = CreateSolidBrush(RGB(192, 192, 192));
-        FillRect(dc, &rc, face);
-        DeleteObject(face);
         wchar_t text[256] = {};
         GetWindowTextW(hwnd, text, 255);
         HFONT oldFont = (HFONT)SelectObject(dc, DefaultGuiFont());
         SIZE sz{};
         GetTextExtentPoint32W(dc, text, (int)wcslen(text), &sz);
+        {
+            HBRUSH face = CreateSolidBrush(RGB(192, 192, 192));
+            FillRect(dc, &rc, face);
+            DeleteObject(face);
+        }
         int top = sz.cy / 2;
         RECT fr = {0, top, rc.right - 1, rc.bottom - 1};
         HBRUSH gray = CreateSolidBrush(RGB(128, 128, 128));
@@ -6011,6 +6171,22 @@ static LRESULT CALLBACK GroupBoxProc(HWND hwnd, UINT msg, WPARAM wp,
         TextOutW(dc, 8, 0, text, (int)wcslen(text));
         SelectObject(dc, oldFont);
         EndPaint(hwnd, &ps);
+        // 整面填底可能蓋住框內控制項（Big Clock BorRadio
+        // 空白，第二十六輪）：重繪重疊兄弟（比照 StaticFrame）
+        if (GetParent(hwnd)) {
+            RECT fr; GetWindowRect(hwnd, &fr);
+            for (HWND sib = GetWindow(GetParent(hwnd), GW_CHILD); sib;
+                 sib = GetWindow(sib, GW_HWNDNEXT)) {
+                if (sib == hwnd || !IsWindowVisible(sib)) continue;
+                RECT sr, inter;
+                GetWindowRect(sib, &sr);
+                if (IntersectRect(&inter, &fr, &sr) &&
+                    (sr.right - sr.left) < (fr.right - fr.left)) {
+                    InvalidateRect(sib, nullptr, TRUE);
+                    UpdateWindow(sib);
+                }
+            }
+        }
         return 0;
     }
     if (msg == WM_ERASEBKGND) return 1;
@@ -6160,6 +6336,10 @@ static HWND CreateGuestControl(const std::wstring& cls,
                                 x, y, w, h,
                                 parent, (HMENU)(UINT_PTR)id, g_inst, nullptr);
     if (hwnd) {
+        Logf("[CTL] 建立 cls=%ls host=%ls title=%ls %d,%d %dx%d "
+             "visible=%d\n", cls.c_str(), hostCls.c_str(),
+             ctlTitle.c_str(), x, y, w, h,
+             (int)IsWindowVisible(hwnd));
         SendMessageW(hwnd, WM_SETFONT, (WPARAM)DefaultGuiFont(), TRUE);
         g_controlId[hwnd] = id;
         g_controlParent[hwnd] = parent;
@@ -15872,7 +16052,9 @@ static LRESULT CALLBACK VbFormWndProc(HWND hwnd, UINT msg, WPARAM wp,
         if (id >= 0 && id < (int)g_vbForm.menuItems.size()) {
             auto& mi = g_vbForm.menuItems[id];
             Logf("[VB] 選單點選 \"%s\"（p-code 未執行）\n", mi.text.c_str());
-            if (mi.text == "Exit") {
+            std::string plain;
+            for (char ch : mi.text) if (ch != '&') plain += ch;
+            if (plain == "Exit") {
                 DestroyWindow(hwnd);  // 宿主視窗關閉，非 guest 事件
                 return 0;
             }
@@ -15893,7 +16075,9 @@ static bool RunVbFormSubset(const std::string& module) {
     size_t bestResIdx = 0;
     for (size_t ri = 0; ri < g_ne.resources.size(); ++ri) {
         auto& r = g_ne.resources[ri];
-        if (r.type != 10 || r.data.size() < 512) continue;  // RT_RCDATA
+        // RT_RCDATA；門檻 128（DUCKHUNT GameOver 表單僅
+        // 256 bytes，舊 512 門檻整張漏掉，第二十六輪）
+        if (r.type != 10 || r.data.size() < 128) continue;
         VbForm f;
         if (!ParseVbForm(r.data, f)) continue;
         Logf("[VB] 表單 \"%s\" %dx%d 控制項 %d 選單 %d\n",
@@ -17139,10 +17323,12 @@ static uint32_t DispatchApi(const Import& im) {
         uint16_t h = a.Word(0);
         auto key = std::make_pair(heapSel, h);
         if (g_localMovable.count(key)) {
+            Logf("[MEM] LocalFree movable heap=%04X h=%04X\n",
+                 heapSel, h);
             uint16_t block = LocalHandleResolve(heapSel, h);
             if (block) FreeLocalRegion(heapSel, perSeg, block);
             g_mem.Write16(heapSel, h, 0);
-            FreeLocalRegion(heapSel, perSeg, h);
+            FreeHandleSlot(heapSel, perSeg, h);
             g_localHandles.erase(key);
             g_localMovable.erase(key);
             g_localLockCount.erase(key);
@@ -17154,6 +17340,8 @@ static uint32_t DispatchApi(const Import& im) {
             g_localHandles.erase(key);
             return 0;
         }
+        Logf("[MEM] LocalFree 失敗 h=%04X DS=%04X heap=%04X perSeg=%d\n",
+             h, g_cpu.DS(), heapSel, (int)perSeg);
         return h;
     }
     if (name == "LocalLock") {
@@ -17222,7 +17410,7 @@ static uint32_t DispatchApi(const Import& im) {
         }
         if (a.Word(2) & 0x0002) {
             // fixed -> movable 轉換：配 handle slot
-            uint16_t handle = AllocLocalRegion(heapSel, perSeg, 16, true);
+            uint16_t handle = AllocHandleSlot(heapSel, perSeg);
             if (handle) {
                 g_mem.Write16(heapSel, handle, nh);
                 g_localHandles[{heapSel, handle}] = nh;
@@ -17272,7 +17460,7 @@ static uint32_t DispatchApi(const Import& im) {
                                      : strcmp(s1.c_str(), s2.c_str());
         static int cmpLog = 0;
         ++cmpLog;
-        if (cmpLog <= 30 || cmpLog % 2000 == 0) {
+        if (cmpLog <= 30 || cmpLog % 500 == 0) {
             Logf("[STR] %s \"%s\" vs \"%s\" -> %d\n", name.c_str(),
                  s1.c_str(), s2.c_str(), r); }
         return (uint16_t)(r < 0 ? -1 : (r > 0 ? 1 : 0));
@@ -17520,8 +17708,13 @@ static uint32_t DispatchApi(const Import& im) {
         ApiArgs a({2});
         auto it = g_files.find(a.Word(0));
         if (it != g_files.end()) {
-            fclose(it->second);
+            FILE* f = it->second;
             g_files.erase(it);
+            g_dosFiles.erase(a.Word(0));
+            bool alias = false;
+            for (auto& kv : g_files) if (kv.second == f) alias = true;
+            for (auto& kv : g_dosFiles) if (kv.second == f) alias = true;
+            if (!alias) fclose(f);
         }
         return 0;
     }
@@ -18725,7 +18918,15 @@ static uint32_t DispatchApi(const Import& im) {
         TEXTMETRICW tm{};
         HFONT useF = nullptr, oldF = nullptr;
         if (!DcHasGuestFont(dc)) {
-            useF = DefaultTcFont();
+            // metrics 以 Latin 字型量測：正黑體 tmMaxCharWidth
+            // 為 CJK 最寬字（51px），終端機型 guest 以此算欄寬
+            // 只剩 12 欄、文字截斷（Windows Command 第二十六輪）。
+            // 繪字仍用正黑體顯示繁中。
+            useF = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE,
+                               FALSE, ANSI_CHARSET, OUT_DEFAULT_PRECIS,
+                               CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+                               DEFAULT_PITCH | FF_SWISS,
+                               L"MS Sans Serif");
             oldF = (HFONT)SelectObject(dc, useF);
         }
         BOOL tmOk = GetTextMetricsW(dc, &tm);
@@ -19667,11 +19868,26 @@ static uint32_t DispatchApi(const Import& im) {
             // 舊 WndProc 預設為類別 proc（Delphi 子類化靠此回傳值
             // 呼叫舊 proc，回 0 會跳 0000:0000）
             auto it = g_windowClass.find(h);
-            if (it != g_windowClass.end())
+            if (it != g_windowClass.end() && it->second->wndProcSel)
                 prev = ((uint32_t)it->second->wndProcSel << 16) |
                        it->second->wndProcOff;
-            else
-                prev = SystemProcThunk("USER", "", 107);
+            else {
+                // 宿主標準控制項（BWCC BorRadio->BUTTON 等）：
+                // prev 須為真控制項 proc，guest 子類化後把
+                // WM_PAINT 轉給 prev，DefWindowProc 不畫按鈕面
+                // （Big Clock BorRadio 空白，第二十六輪）
+                wchar_t cn[64] = {};
+                GetClassNameW(h, cn, 64);
+                std::wstring hostCls = UpperWide(cn);
+                if (hostCls == L"BUTTON" || hostCls == L"EDIT" ||
+                    hostCls == L"STATIC" || hostCls == L"LISTBOX" ||
+                    hostCls == L"COMBOBOX" || hostCls == L"SCROLLBAR") {
+                    prev = SystemProcThunk(
+                        "USER", "StdClassProc:" + FromWide(hostCls), -1);
+                    g_stdProcThunks[(uint16_t)prev] = hostCls;
+                } else
+                    prev = SystemProcThunk("USER", "", 107);
+            }
         }
         if (index >= 0) {
             auto& extra = g_windowExtra[h];
@@ -19701,9 +19917,23 @@ static uint32_t DispatchApi(const Import& im) {
                 case -12: return (uint16_t)GetDlgCtrlID(h);
                 case -4: {
                     auto it = g_windowClass.find(h);
-                    if (it != g_windowClass.end())
+                    if (it != g_windowClass.end() &&
+                        it->second->wndProcSel)
                         return ((uint32_t)it->second->wndProcSel << 16) |
                                it->second->wndProcOff;
+                    wchar_t cn[64] = {};
+                    GetClassNameW(h, cn, 64);
+                    std::wstring hostCls = UpperWide(cn);
+                    if (hostCls == L"BUTTON" || hostCls == L"EDIT" ||
+                        hostCls == L"STATIC" || hostCls == L"LISTBOX" ||
+                        hostCls == L"COMBOBOX" ||
+                        hostCls == L"SCROLLBAR") {
+                        uint32_t t = SystemProcThunk(
+                            "USER", "StdClassProc:" + FromWide(hostCls),
+                            -1);
+                        g_stdProcThunks[(uint16_t)t] = hostCls;
+                        return t;
+                    }
                     // 桌面/系統視窗無 guest 類別：回 DefWindowProc
                     // thunk（WNEKO 子類化桌面，回 0 會自行結束，
                     // 第十三輪）
@@ -21738,6 +21968,7 @@ static uint32_t DispatchApi(const Import& im) {
             Logf("[MEM] LocalInit heap 移至資料尾 next=%04X limit=%04X\n",
                  heap.next, heap.limit);
         }
+        heap.start = heap.next;
         // 同段重複 LocalInit 不重置活 heap（第二十二輪：
         // 重置 blocks/next 重新配置同 offset 覆寫活資料）
         auto exist = g_localHeaps.find(seg);
