@@ -249,6 +249,9 @@ static std::map<uint16_t, FILE*> g_files;  // Win16 HFILE（與
 static int g_dosNextHandle = 5;
 static std::string g_dosBaseDir;  // guest exe 目錄（相對路徑基準）
 static std::string g_lastFileFail;  // 最近開啟失敗檔案（停機診斷用）
+static void NoteFileFail(const std::string& name) {
+    if (!name.empty()) g_lastFileFail = name;
+}
 static uint16_t g_lastDosError = 0;  // AH=59 extended error
 static uint16_t g_dtaSel = 0, g_dtaOff = 0x80;
 // 根目錄相對（\e20-ii\file）/磁碟絕對路徑寫入對映
@@ -363,6 +366,17 @@ static std::wstring ToWide(const std::string& s) {
         while (j < s.size()) {
             uint8_t b = (uint8_t)s[j];
             if (b < 0x80) { ++j; continue; }
+            // 度數符號 °C/°F：0xB0 在 CP1252 是 °，但 B0 46/43
+            // 也是合法 Big5（蚌/蚓），西文程式的單位標籤會被
+            // 誤解成漢字（CAS31，第二十九輪）。B0 後接 C/F 且
+            // 其後非英文字母時視為 ° 單字走 CP1252；繁中文字
+            // 的 Big5 trail 為 ASCII 時 lead 極少恰為 B0 且後
+            // 續單位型態，取捨明標。
+            if (b == 0xB0 && j + 1 < s.size() &&
+                (s[j + 1] == 'C' || s[j + 1] == 'F') &&
+                (j + 2 >= s.size() ||
+                 !isalpha((uint8_t)s[j + 2])))
+                break;
             if (j + 1 < s.size()) {
                 uint8_t t = (uint8_t)s[j + 1];
                 if ((t >= 0x40 && t <= 0x7E) || (t >= 0xA1 && t <= 0xFE)) {
@@ -391,6 +405,21 @@ static std::wstring ToWide(const std::string& s) {
         }
     }
     return out;
+}
+// 內部診斷字串（fault 等）是 UTF-8 原始碼字面值，不可走
+// ToWide 的 Big5 解碼（真機停機框亂碼，第二十九輪）：
+// 合法 UTF-8 走 CP_UTF8，否則退回 guest ANSI/Big5 解碼
+static std::wstring Utf8OrAnsiToWide(const std::string& s) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                s.data(), (int)s.size(), nullptr, 0);
+    if (n > 0) {
+        std::wstring w(n, 0);
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(),
+                            (int)s.size(), w.data(), n);
+        return w;
+    }
+    return ToWide(s);
 }
 
 // ---------------------------------------------------------------------------
@@ -1608,7 +1637,7 @@ static void CpuStep(Cpu& c) {
                 if (!f && (al & 3) == 2) f = fopen(path.c_str(), "rb");
                 Logf("[DOS] INT21 AH=%02X %s -> %s\n", ah, name.c_str(),
                      f ? "OK" : "失敗");
-                if (!f) { c.cf = true; c.AX() = 2; return; }
+                if (!f) { NoteFileFail(name); c.cf = true; c.AX() = 2; return; }
                 int h = g_dosNextHandle++;
                 while (g_dosFiles.count(h) || g_files.count((uint16_t)h))
                     h = g_dosNextHandle++;
@@ -3499,6 +3528,7 @@ struct GuestClass {
 };
 static std::map<uint16_t, std::wstring> g_stdProcThunks;  // thunkOff->標準類別
 static std::map<HWND, WNDPROC> g_hostOrigProc;  // 子類化前宿主原 proc
+static std::set<HWND> g_stdPaintDelegated;  // 本次 WM_PAINT guest 已委派標準 proc
 static int g_cmdNotifyDepth = 0;  // 衍生 BUTTON 點擊通知偵測
 static std::wstring g_lastStdClassQuery;
 static long g_apiSeq = 0;
@@ -5600,7 +5630,10 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN ||
                     msg == WM_MBUTTONDOWN)
                     SetFocus(hwnd);  // 點擊取得鍵盤焦點（WM_CHAR 進 guest）
-                if (msg == WM_PAINT) g_paintValidated[hwnd] = false;
+                if (msg == WM_PAINT) {
+                    g_paintValidated[hwnd] = false;
+                    g_stdPaintDelegated.erase(hwnd);
+                }
                 if (msg == WM_COMMAND) {
                     ++g_cmdNotifyDepth;
                     Logf("[DLG] WM_COMMAND id=%u code=%u dlg=%d\n",
@@ -5648,6 +5681,26 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     procSel, procOff,
                     {GuestHwnd(hwnd), (uint16_t)msg, guestWp,
                      (uint16_t)(guestLp >> 16), (uint16_t)(guestLp & 0xFFFF)});
+                if (msg == WM_PAINT && g_hostOrigProc.count(hwnd) &&
+                    !g_stdPaintDelegated.count(hwnd)) {
+                    // 衍生 EDIT（VB ThunderMh3dText）focused 時
+                    // guest WM_PAINT 只 BeginPaint/EndPaint 驗證、
+                    // 不委派 EDIT 重繪（真 Win16 EDIT 在 WM_CHAR
+                    // 已直接繪字）；本層 erase 預填會擦掉文字，
+                    // 補宿主 EDIT 以 GetDC 繪一次（CAS31 Tag
+                    // Name 打字未顯示，第二十九輪）。僅 EDIT，
+                    // BUTTON 等自繪控制項不補。
+                    auto gcIt2 = g_windowClass.find(hwnd);
+                    if (gcIt2 != g_windowClass.end() && gcIt2->second &&
+                        gcIt2->second->baseClass == L"EDIT") {
+                        HDC dc = GetDC(hwnd);
+                        if (dc) {
+                            CallWindowProcW(g_hostOrigProc[hwnd], hwnd,
+                                            WM_PAINT, (WPARAM)dc, 0);
+                            ReleaseDC(hwnd, dc);
+                        }
+                    }
+                }
                 if (msg == WM_PAINT && g_iconicDefaultPaint.count(hwnd)) {
                     // guest WM_PAINT erase 蓋掉 PAINTICON 圖示後重繪
                     // （BailOut）；自繪圖示者不進此路徑（WINEYES）
@@ -7046,6 +7099,7 @@ static uint32_t GuestSendMessage(HWND hwnd, uint16_t msg, uint16_t wp,
 static uint32_t CallStdClassProc(const std::wstring& base, HWND hwnd,
                                  uint16_t msg, uint16_t wp, uint32_t lp) {
     if (!hwnd) return 0;
+    if (msg == WM_PAINT) g_stdPaintDelegated.insert(hwnd);
     WNDPROC proc = nullptr;
     auto it = g_hostOrigProc.find(hwnd);
     if (it != g_hostOrigProc.end()) proc = it->second;
@@ -8778,6 +8832,7 @@ static bool DispatchApi7(const std::string& name, const Import& im,
                 Logf("[KERNEL] Dos3Call AH=%02X %s -> %s\n", ah,
                      name.c_str(), f ? "OK" : "失敗");
                 if (!f) {
+                    NoteFileFail(name);
                     setCarry(true); c.AX() = 2;
                     g_lastDosError = 2;  // file not found
                     break;
@@ -12175,7 +12230,7 @@ static bool DispatchApi7GdiMm(const std::string& name, const Import& im,
         std::string path = GuestPath(a.Str(0));
         uint16_t style = a.Word(2);
         FILE* f = fopen(path.c_str(), (style & 0x1000) ? "wb" : "rb");
-        if (!f) { out = 0xFFFF; return true; }
+        if (!f) { NoteFileFail(a.Str(0)); out = 0xFFFF; return true; }
         uint16_t fh = GuestFile(f);
         uint16_t g = g_nextHandle++;
         g_lzFiles[g] = fh;
@@ -17815,9 +17870,9 @@ static uint32_t DispatchApi(const Import& im) {
             f = fopen(path.c_str(), "w+b");
         // OF_EXIST（0x4000）探測失敗是正常流程（如 SBCEASY
         // 探測 dwspydes.dll 語言版），不記錄為停機診斷的
-        // 最近失敗檔（第二十五輪真機誤導）；成功開啟清除
-        if (!f && !(ofStyle & 0x4000)) g_lastFileFail = origPath;
-        if (f) g_lastFileFail.clear();
+        // 最近失敗檔（第二十五輪真機誤導）；成功開啟不清除，
+        // 停機診斷才看得到 File not found 的檔名（第二十九輪）
+        if (!f && !(ofStyle & 0x4000)) NoteFileFail(origPath);
         Logf("[FILE] open %s mode=%s -> %s\n", path.c_str(), mode,
              f ? "ok" : "fail");
         if (!f && ofSel)  // OFSTRUCT.nErrCode=2 檔案不存在（Klotski）
@@ -18976,28 +19031,58 @@ static uint32_t DispatchApi(const Import& im) {
             GetTextExtentPoint32W(dc, t.c_str(), (int)t.size(), &sz);
             return (int)sz.cx;
         };
-        std::vector<std::wstring> lines;
-        std::wstring cur;
+        // DT_NOPREFIX 未設時 & 為加速鍵前綴：&x 顯示 x 加底線、
+        // && 顯示 &（真 Win16 DrawText 語意；VB 按鈕 caption
+        // H&elp/CW &Calcs 靠此，第二十九輪 CAS31）
+        struct DtLine {
+            std::wstring text;
+            std::vector<char> underline;  // 與 text 等長
+        };
+        std::vector<DtLine> lines;
+        DtLine cur;
+        bool prefixNext = false;
         for (size_t i = 0; i <= wtext.size(); ++i) {
             if (i == wtext.size() || wtext[i] == L'\n') {
                 lines.push_back(cur);
-                cur.clear();
+                cur = DtLine{};
+                prefixNext = false;
                 continue;
             }
             if (wtext[i] == L'\r') continue;
-            cur += wtext[i];
+            if (!(format & DT_NOPREFIX) && wtext[i] == L'&' &&
+                !prefixNext) {
+                if (i + 1 < wtext.size() && wtext[i + 1] == L'&') {
+                    cur.text += L'&';
+                    cur.underline.push_back(0);
+                    ++i;
+                } else if (i + 1 < wtext.size() &&
+                           wtext[i + 1] != L'\n') {
+                    prefixNext = true;
+                    continue;
+                } else {
+                    continue;  // 行尾單獨 & 不顯示
+                }
+            } else {
+                cur.text += wtext[i];
+                cur.underline.push_back(prefixNext ? 1 : 0);
+                prefixNext = false;
+            }
             if ((format & DT_WORDBREAK) && !(format & DT_SINGLELINE) &&
-                maxW > 0 && textW(cur) > maxW && cur.size() > 1) {
-                wchar_t last = cur.back();
-                cur.pop_back();
+                maxW > 0 && textW(cur.text) > maxW &&
+                cur.text.size() > 1) {
+                DtLine next;
+                next.text = std::wstring(1, cur.text.back());
+                next.underline.push_back(cur.underline.back());
+                cur.text.pop_back();
+                cur.underline.pop_back();
                 lines.push_back(cur);
-                cur = std::wstring(1, last);
+                cur = next;
             }
         }
         int totalH = lineH * (int)lines.size();
         if (format & DT_CALCRECT) {
             int w = 0;
-            for (auto& line : lines) w = std::max(w, textW(line));
+            for (auto& line : lines) w = std::max(w, textW(line.text));
             g_mem.Write16(rSel, rOff + 4, (uint16_t)(rc.left + w));
             g_mem.Write16(rSel, rOff + 6, (uint16_t)(rc.top + totalH));
             restoreFont();
@@ -19008,11 +19093,26 @@ static uint32_t DispatchApi(const Import& im) {
         if (format & DT_BOTTOM) y = rc.bottom - totalH;
         UINT oldAlign = SetTextAlign(dc, TA_LEFT | TA_TOP);
         for (auto& line : lines) {
-            int w = textW(line);
+            int w = textW(line.text);
             int x = rc.left;
             if ((format & 0x3) == DT_CENTER) x = rc.left + (maxW - w) / 2;
             if ((format & 0x3) == DT_RIGHT) x = rc.right - w;
-            TextOutW(dc, x, y, line.c_str(), (int)line.size());
+            TextOutW(dc, x, y, line.text.c_str(),
+                     (int)line.text.size());
+            // 加速鍵底線
+            for (size_t k = 0; k < line.text.size(); ++k) {
+                if (!line.underline[k]) continue;
+                int x0 = x + textW(line.text.substr(0, k));
+                int x1 = x0 + textW(line.text.substr(k, 1));
+                int uy = y + (tm.tmAscent ? tm.tmAscent + 1
+                                           : lineH - 2);
+                HPEN pen = CreatePen(PS_SOLID, 1, GetTextColor(dc));
+                HGDIOBJ oldPen = SelectObject(dc, pen);
+                MoveToEx(dc, x0, uy, nullptr);
+                LineTo(dc, x1, uy);
+                SelectObject(dc, oldPen);
+                DeleteObject(pen);
+            }
             y += lineH;
             if (format & DT_SINGLELINE) break;
         }
@@ -22781,6 +22881,16 @@ static int SelfTest() {
     check(c.CX() == 24, "push/pop/shl");
     check(g_mem.Read16(0x4000, 0x100) == 24, "mov [mem], reg");
     check(!c.halted, "retf to sentinel");
+    // 度數單位 °F/°C 不誤解 Big5、一般 Big5 不受影響（第二十九輪）
+    check(ToWide(std::string("\xB0" "F")) == L"\u00B0F",
+          "ToWide degree F");
+    check(ToWide(std::string("\xB0" "C")) == L"\u00B0C",
+          "ToWide degree C");
+    check(ToWide(std::string("\xA4\x48")) == L"\u4EBA",
+          "ToWide Big5 trail ASCII");
+    check(Utf8OrAnsiToWide("回呼跳到無效 segment 3200:7468") ==
+              L"回呼跳到無效 segment 3200:7468",
+          "Utf8OrAnsiToWide fault UTF-8");
 
     // string ops: rep movsb
     const char* src = "Win16";
@@ -24655,11 +24765,12 @@ int main(int argc, char** argv) {
             c.fault.find("INT21 AH=00") == std::string::npos &&
             c.fault.find("INT21 AH=4C") == std::string::npos) {
             std::wstring msg = L"Win16 程式已停機：\n" +
-                ToWide(c.fault.empty()
+                Utf8OrAnsiToWide(c.fault.empty()
                            ? std::string("未知原因（詳見 win16layer.log）")
                            : c.fault) + L"\n";
             if (!g_lastFileFail.empty())
-                msg += L"最近開啟失敗的檔案：" + ToWide(g_lastFileFail) +
+                msg += L"最近開啟失敗的檔案：" +
+                       Utf8OrAnsiToWide(g_lastFileFail) +
                        L"\n（樣本包缺檔時請把合法取得的檔案放到 exe 同目錄）\n";
             MessageBoxW(nullptr, msg.c_str(), L"Win16 轉換層診斷",
                         MB_OK | MB_ICONEXCLAMATION);
